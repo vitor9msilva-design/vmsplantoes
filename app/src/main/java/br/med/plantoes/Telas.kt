@@ -45,6 +45,12 @@ interface Acoes {
     fun abrirDia(dia: LocalDate)
     fun tornarFixo(p: Plantao)
     fun automatizar()
+    fun editarCompromisso(c: Compromisso?, preset: Long? = null)
+    fun excluirCompromisso(c: Compromisso)
+    fun exportarLivres()
+    fun editarMetaLocal(local: String)
+    fun alternarSono(ligar: Boolean)
+    fun voltar()
 }
 
 /** Tudo o que as telas precisam saber para se desenhar. */
@@ -63,9 +69,15 @@ data class Dados(
     val metaMes: Double = 0.0,
     val bloqueio: Boolean = false,
     val series: List<Serie> = emptyList(),
+    val comps: List<Compromisso> = emptyList(),
+    /** Descontar o sono (23h–06h) nas noites sem plantão. */
+    val sono: Boolean = true,
 ) {
     /** Locais pagos por salário fixo: os plantões lá não pedem fichas. */
-    val locaisFixos: Set<String> by lazy { fixos.map { it.local.trim() }.filter { it.isNotEmpty() }.toSet() }
+    val locaisFixos: Set<String> by lazy { Fixos.locaisDoSalario(lista.map { it.local } + regras.keys, fixos) }
+
+    /** Outros períodos ocupados entre [de] e [ate]: sono (se ligado) e compromissos. */
+    fun extras(de: Long, ate: Long): List<LongArray> = Livre.extras(ativos, comps, de, ate, sono)
 
     /** Plantões que são meus (os repassados a colegas ficam de fora das contas). */
     val ativos: List<Plantao> by lazy { lista.filter { it.ativo } }
@@ -76,6 +88,13 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
     internal val tickers = mutableListOf<() -> Unit>()
     internal var meta = 100.0
     internal var locaisFixos: Set<String> = emptySet()
+    internal var regras: Map<String, Regra> = emptyMap()
+
+    /** Meta em R$/h do local: a própria (se definida) ou a geral. */
+    internal fun metaHoraDe(local: String): Double = regras[local.trim()]?.metaHora?.takeIf { it > 0 } ?: meta
+
+    /** Prepara as variáveis usadas pelas linhas de plantão antes de desenhar uma tela. */
+    internal fun preparar(d: Dados) { tickers.clear(); meta = d.meta; locaisFixos = d.locaisFixos; regras = d.regras }
 
     /** 0 = semana, 1 = mês, 2 = horários livres */
     var calModo = 0
@@ -85,27 +104,31 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
     var mesGanhos: YearMonth = YearMonth.now()
     /** Aba Financeiro: 0 = mês, 1 = linha do tempo */
     var finModo = 0
+    /** Agenda: 0 = plantões, 1 = compromissos */
+    var agModo = 0
+    /** Horas livres: quantos dias à frente */
+    var livDias = 7
     var semana: LocalDate = inicioSemana(LocalDate.now())
     var mes: YearMonth = YearMonth.now()
     var diaSel: LocalDate = LocalDate.now()
 
-    fun inicioSemana(d: LocalDate): LocalDate = d.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
+    fun inicioSemana(d: LocalDate): LocalDate = d.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
 
     /** Atualiza só os números que mudam com o tempo (contagem, barra), sem redesenhar a tela. */
     fun tick() = tickers.forEach { it() }
 
     /** Meta do plantão: R$/h da meta × horas. Só para plantões fixos que não são pagos por salário. */
     internal fun metaDe(p: Plantao): Double? =
-        if (p.avulso || !p.ativo || p.local.trim() in locaisFixos) null else meta * p.horas
+        if (p.avulso || !p.ativo || p.local.trim() in locaisFixos) null else metaHoraDe(p.local) * p.horas
 
     internal fun cor(p: Plantao, conf: Set<String>) = if (p.id in conf) pal.choque else corDo(p.local)
 
     // ======================= INÍCIO =======================
     fun inicio(d: Dados): View {
-        tickers.clear(); meta = d.meta; locaisFixos = d.locaisFixos
+        preparar(d)
         val v = ui.col()
         val hoje = d.now.ldt().toLocalDate()
-        v.addView(ui.cabecalho("Plantões", diaLongo(hoje)))
+        v.addView(ui.cabecalho("Plantões", diaLongo(hoje)) { a.irPara(5) })
         if (d.faltas.isNotEmpty())
             v.addView(aviso("Os alarmes podem não tocar", "Falta liberar: ${d.faltas.joinToString(", ")}.", "Corrigir") { a.permissoes() })
         val fut = d.ativos.filter { it.fim > d.now }
@@ -147,43 +170,49 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
                 brl0(rm.total) to "no mês até agora",
                 (if (rm.horasProd > 0) "${brl0(rm.prod / rm.horasProd)}/h" else "–") to "produtividade",
             )
-        ).apply { setOnClickListener { a.irPara(3) } })
+        ).apply { setOnClickListener { a.irPara(4) } })
         return v
     }
 
     internal fun cartaoProximo(prox: Plantao?, d: Dados, conf: Set<String>): View {
-        val card = ui.card(raio = 20f)
+        val card = ui.card(raio = 22f)
         val v = ui.col(20, 20)
+        // cartão em destaque: degradê na cor do tema, texto branco
+        card.setCardBackgroundColor(0); card.strokeWidth = 0; card.cardElevation = ui.dpf(4f)
+        v.background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+            intArrayOf(pal.acc, pal.accEscuro)).apply { cornerRadius = ui.dpf(22f) }
+        val hero1 = android.graphics.Color.WHITE; val hero2 = 0xEEFFFFFF.toInt(); val hero3 = 0xB8FFFFFF.toInt()
+        val heroPill = 0x33FFFFFF; val heroTrilho = 0x38FFFFFF; val heroAlerta = 0xFFFDE68A.toInt()
         if (prox == null) {
-            v.addView(ui.tv("Nenhum plantão agendado", 19f, pal.ink, 600))
-            v.addView(ui.tv("Toque em Plantão para cadastrar, ou receba a escala da página em Ajustes.", 14f, pal.mute), ui.lp(top = 6))
+            v.addView(ui.tv("Nenhum plantão agendado", 19f, hero1, 600))
+            v.addView(ui.tv("Toque em Plantão para cadastrar, ou receba a escala da página em Ajustes.", 14f, hero3), ui.lp(top = 6))
             card.addView(v); return card
         }
         val corP = cor(prox, conf)
         val topo = ui.lin()
         topo.addView(ui.ponto(corP, 10))
-        topo.addView(ui.tv(prox.local + if (prox.setor.isNotBlank()) " · ${prox.setor}" else "", 15f, pal.ink2, 600), ui.lp(0, WRAP, start = 8, peso = 1f))
-        val status = ui.pill("", pal.acc, pal.accClaro)
+        topo.addView(ui.tv(prox.local + if (prox.setor.isNotBlank()) " · ${prox.setor}" else "", 15f, hero2, 600), ui.lp(0, WRAP, start = 8, peso = 1f))
+        val status = ui.pill("", hero1, heroPill)
         topo.addView(status)
         v.addView(topo)
 
-        val rotulo = ui.tv("", 13f, pal.mute, 500)
+        val rotulo = ui.tv("", 13f, hero3, 500)
         v.addView(rotulo, ui.lp(top = 16))
-        val cont = ui.tv("", 44f, pal.ink, 700, num = true)
+        val cont = ui.tv("", 44f, hero1, 700, num = true)
         v.addView(cont, ui.lp(top = 4))
         val dt = prox.inicio.ldt().toLocalDate()
-        v.addView(ui.tv("${diaLongo(dt)}\n${hm(prox.inicio)} – ${hm(prox.fim)} · ${horas(prox.durMin.toLong())}", 14f, pal.ink2, 400, num = true), ui.lp(top = 8))
+        v.addView(ui.tv("${diaLongo(dt)}\n${hm(prox.inicio)} – ${hm(prox.fim)} · ${horas(prox.durMin.toLong())}", 14f, hero2, 400, num = true), ui.lp(top = 8))
         val regra = d.regras[prox.local.trim()]
         if (regra != null && (regra.deslocMin > 0 || regra.levar.isNotBlank())) {
             val dicas = ui.col()
-            if (regra.deslocMin > 0) dicas.addView(ui.tv("Saia até ${hm(prox.inicio - regra.deslocMin * MIN)} · ${regra.deslocMin} min de trajeto", 14f, pal.acc, 600, num = true))
-            if (regra.levar.isNotBlank()) dicas.addView(ui.tv("Não esquecer: ${regra.levar}", 14f, pal.ink2, 500), ui.lp(top = 4))
+            if (regra.deslocMin > 0) dicas.addView(ui.tv("Saia até ${hm(prox.inicio - regra.deslocMin * MIN)} · ${regra.deslocMin} min de trajeto", 14f, hero1, 600, num = true))
+            if (regra.levar.isNotBlank()) dicas.addView(ui.tv("Não esquecer: ${regra.levar}", 14f, hero2, 500), ui.lp(top = 4))
             v.addView(dicas, ui.lp(top = 10))
         }
 
         // barra de progresso simples: trilho cinza com parte preenchida na cor do hospital
-        val barra = ui.lin().apply { background = ui.fundo(pal.surface2, 4f) }
-        val cheio = View(ui.c).apply { background = ui.fundo(corP, 4f) }
+        val barra = ui.lin().apply { background = ui.fundo(heroTrilho, 4f) }
+        val cheio = View(ui.c).apply { background = ui.fundo(hero1, 4f) }
         val vazio = View(ui.c)
         barra.addView(cheio, LinearLayout.LayoutParams(0, ui.dp(6), 0f))
         barra.addView(vazio, LinearLayout.LayoutParams(0, ui.dp(6), 1f))
@@ -194,17 +223,17 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
             barra.requestLayout()
         }
         v.addView(barra, ui.lp(top = 16))
-        val legendaBarra = ui.tv("", 12f, pal.mute, 400, num = true)
+        val legendaBarra = ui.tv("", 12f, hero3, 400, num = true)
         v.addView(legendaBarra, ui.lp(top = 6))
 
-        v.addView(ui.divisor(0), ui.lp(h = 1, top = 16, bottom = 14))
+        v.addView(View(ui.c).apply { setBackgroundColor(heroTrilho) }, ui.lp(h = ui.dp(1), top = 16, bottom = 14))
         val alarmes = ui.lin()
         val estados = mutableListOf<Triple<android.widget.TextView, Long, String>>()
         for ((rot, t) in listOf("Aviso 1 dia antes" to prox.inicio - DAY, "Aviso 2 h antes" to prox.inicio - 2 * HOUR)) {
             val c = ui.col()
-            c.addView(ui.tv(rot, 12f, pal.mute, 500))
-            c.addView(ui.tv("${diaCurto(t)}, ${hm(t)}", 15f, pal.ink, 600, num = true), ui.lp(top = 3))
-            val est = ui.tv("", 12f, pal.acc, 500)
+            c.addView(ui.tv(rot, 12f, hero3, 500))
+            c.addView(ui.tv("${diaCurto(t)}, ${hm(t)}", 15f, hero1, 600, num = true), ui.lp(top = 3))
+            val est = ui.tv("", 12f, hero1, 500)
             c.addView(est, ui.lp(top = 3))
             estados.add(Triple(est, t, rot))
             alarmes.addView(c, ui.lp(0, WRAP, peso = 1f))
@@ -212,13 +241,16 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
         v.addView(alarmes)
 
         val hoje = LocalDate.now()
+        var primeira = true
         val atualizar = {
-            val now = System.currentTimeMillis().coerceAtLeast(d.now)
+            // ao desenhar usa a hora dos dados; nas atualizações seguintes, o relógio
+            val now = if (primeira) d.now else System.currentTimeMillis()
+            primeira = false
             val emCurso = prox.inicio <= now
             val alvo = if (emCurso) prox.fim - now else prox.inicio - now
             rotulo.text = if (emCurso) "Termina em" else "Começa em"
             cont.text = contagem(alvo)
-            cont.setTextColor(if (!emCurso && alvo < 2 * HOUR) pal.choque else pal.ink)
+            cont.setTextColor(if (!emCurso && alvo < 2 * HOUR) heroAlerta else hero1)
             status.text = when {
                 emCurso -> "Em andamento"
                 dt == hoje -> "Hoje"
@@ -239,7 +271,7 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
             if (barra.visibility == View.VISIBLE) legendaBarra.visibility = View.VISIBLE
             for ((tv, t, _) in estados) {
                 tv.text = if (t <= now) "Já tocou" else "Agendado"
-                tv.setTextColor(if (t <= now) pal.mute else pal.acc)
+                tv.setTextColor(if (t <= now) hero3 else hero1)
             }
         }
         atualizar()
@@ -281,7 +313,7 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
         itens.forEachIndexed { i, (num, rot) ->
             val c = ui.card(raio = 14f)
             val v = ui.col(14, 14)
-            v.addView(ui.tv(num, 20f, pal.ink, 700, num = true))
+            v.addView(ui.tv(num, if (num.length > 7) 16f else 20f, pal.ink, 700, num = true).apply { maxLines = 1 })
             v.addView(ui.tv(rot, 12f, pal.mute, 500), ui.lp(top = 4))
             c.addView(v)
             r.addView(c, ui.lp(0, WRAP, start = if (i == 0) 0 else 8, peso = 1f))
@@ -362,7 +394,7 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
             if ((p.uti ?: 0) > 0) partes += "${p.uti} UTI"
             partes += brl0(p.ganho)
             partes += "${brl0(p.porHora)}/h"
-            val corG = if (p.porHora >= meta) pal.livreTexto else pal.alerta
+            val corG = if (p.porHora >= metaHoraDe(p.local)) pal.livreTexto else pal.alerta
             if (p.inicio <= now) {
                 info.addView(ui.pill(partes.joinToString(" · "), corG), ui.lp(WRAP, WRAP, top = 8))
                 if (metaP != null) {
@@ -392,11 +424,21 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
 
     // ======================= AGENDA =======================
     fun agenda(d: Dados): View {
-        tickers.clear(); meta = d.meta; locaisFixos = d.locaisFixos
+        preparar(d)
         val v = ui.col()
         val fut = d.ativos.filter { it.fim > d.now }
-        v.addView(ui.cabecalho("Agenda",
+        v.addView(ui.cabecalho(acao = { a.irPara(5) }, titulo = "Agenda", sub =
             if (fut.isEmpty()) "Nenhum plantão pela frente" else "${pl(fut.size, "plantão", "plantões")} pela frente · ${horas(fut.sumOf { it.durMin.toLong() })}"))
+        // abas: plantões | compromissos
+        val tg = MaterialButtonToggleGroup(ui.c).apply { isSingleSelection = true; isSelectionRequired = true }
+        val est = com.google.android.material.R.attr.materialButtonOutlinedStyle
+        val b0 = MaterialButton(ui.c, null, est).apply { text = "Plantões"; isAllCaps = false; id = View.generateViewId() }
+        val b1 = MaterialButton(ui.c, null, est).apply { text = "Compromissos"; isAllCaps = false; id = View.generateViewId() }
+        tg.addView(b0, ui.lp(0, WRAP, peso = 1f)); tg.addView(b1, ui.lp(0, WRAP, peso = 1f))
+        tg.check(if (agModo == 1) b1.id else b0.id)
+        tg.addOnButtonCheckedListener { _, id, ok -> val n = if (id == b1.id) 1 else 0; if (ok && n != agModo) { agModo = n; tg.post { a.redesenhar() } } }
+        v.addView(tg, ui.lp(bottom = 12))
+        if (agModo == 1) { listaCompromissos(v, d); return v }
         val conf = Store.conflitos(fut)
         if (conf.isNotEmpty()) v.addView(aviso("Choque de horário", "${conf.size} plantões se sobrepõem. Estão marcados em vermelho.", "Calendário") { calMes = false; a.irPara(2) })
         cartaoPadroes(v, d)
@@ -414,6 +456,43 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
         return v
     }
 
+    internal fun listaCompromissos(v: LinearLayout, d: Dados) {
+        val lista = d.comps.filter { it.fim > d.now - 12 * HOUR }.sortedBy { it.inicio }
+        if (lista.isEmpty()) {
+            v.addView(vazioGrande("Nenhum compromisso", "Estudo, aula, consulta, academia: tudo o que ocupa seu tempo além dos plantões. Eles entram no calendário e saem das horas livres."))
+            v.addView(MaterialButton(ui.c).apply { text = "+ Novo compromisso"; isAllCaps = false; setOnClickListener { a.editarCompromisso(null) } }, ui.lp(top = 4))
+            return
+        }
+        val hoje = d.now.ldt().toLocalDate()
+        for ((dia, cs) in lista.groupBy { it.inicio.ldt().toLocalDate() }) {
+            val rel = when (dia) { hoje -> "Hoje · "; hoje.plusDays(1) -> "Amanhã · "; else -> "" }
+            v.addView(ui.secao(rel + diaCurto(dia), horas(cs.sumOf { it.durMin.toLong() })))
+            cs.forEach { v.addView(compromissoRow(it, d.now)) }
+        }
+    }
+
+    fun compromissoRow(c: Compromisso, now: Long): View {
+        val card = ui.card()
+        if (c.fim < now) card.alpha = 0.55f
+        val r = ui.lin(Gravity.TOP)
+        r.setPadding(ui.dp(16), ui.dp(14), ui.dp(4), ui.dp(14))
+        val t = ui.col()
+        t.addView(ui.tv(hm(c.inicio), 17f, pal.ink, 600, num = true))
+        t.addView(ui.tv(hm(c.fim), 13f, pal.mute, 400, num = true), ui.lp(top = 4))
+        r.addView(t, LinearLayout.LayoutParams(ui.dp(58), WRAP))
+        r.addView(View(ui.c).apply { background = ui.fundo(Compromisso.cor(c.categoria), 2f) },
+            LinearLayout.LayoutParams(ui.dp(3), MATCH).apply { marginEnd = ui.dp(14) })
+        val info = ui.col()
+        info.addView(ui.tv(c.titulo, 16f, pal.ink, 600))
+        info.addView(ui.tv("${c.categoria} · ${horas(c.durMin.toLong())}", 13f, pal.mute), ui.lp(top = 4))
+        if (c.obs.isNotBlank()) info.addView(ui.tv(c.obs, 13f, pal.ink2), ui.lp(top = 4))
+        r.addView(info, ui.lp(0, WRAP, peso = 1f))
+        r.addView(ui.icone(R.drawable.ic_delete, "Excluir compromisso") { a.excluirCompromisso(c) }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+        card.addView(r)
+        card.setOnClickListener { a.editarCompromisso(c) }
+        return card
+    }
+
     internal fun vazioGrande(t: String, s: String): View {
         val c = ui.card()
         val v = ui.col(20, 28)
@@ -426,23 +505,22 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
 
     // ======================= CALENDÁRIO =======================
     fun calendario(d: Dados): View {
-        tickers.clear(); meta = d.meta; locaisFixos = d.locaisFixos
+        preparar(d)
         val v = ui.col()
-        v.addView(ui.cabecalho("Calendário"))
+        v.addView(ui.cabecalho("Calendário") { a.irPara(5) })
         val tg = MaterialButtonToggleGroup(ui.c).apply { isSingleSelection = true; isSelectionRequired = true }
         val estilo = com.google.android.material.R.attr.materialButtonOutlinedStyle
         val bS = MaterialButton(ui.c, null, estilo).apply { text = "Semana"; isAllCaps = false; id = View.generateViewId() }
         val bM = MaterialButton(ui.c, null, estilo).apply { text = "Mês"; isAllCaps = false; id = View.generateViewId() }
-        val bL = MaterialButton(ui.c, null, estilo).apply { text = "Livres"; isAllCaps = false; id = View.generateViewId() }
-        val ids = listOf(bS.id, bM.id, bL.id)
-        tg.addView(bS, ui.lp(0, WRAP, peso = 1f)); tg.addView(bM, ui.lp(0, WRAP, peso = 1f)); tg.addView(bL, ui.lp(0, WRAP, peso = 1f))
+        val ids = listOf(bS.id, bM.id)
+        tg.addView(bS, ui.lp(0, WRAP, peso = 1f)); tg.addView(bM, ui.lp(0, WRAP, peso = 1f))
+        if (calModo > 1) calModo = 0
         tg.check(ids[calModo])
         tg.addOnButtonCheckedListener { _, id, checked ->
             val novo = ids.indexOf(id)
             if (checked && novo != calModo) { calModo = novo; tg.post { a.redesenhar() } }
         }
         v.addView(tg, ui.lp(bottom = 12))
-        if (calModo == 2) { livresConteudo(v, d); return v }
 
         val nav = ui.lin()
         val titulo = if (calMes) mesAno(mes) else "${diaCurto(semana)} – ${diaCurto(semana.plusDays(6))}"
@@ -464,18 +542,21 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
         if (!calMes) {
             card.addView(WeekView(ui.c, pal).apply {
                 semanaIni = semana; dados = lista; descansoMin = d.descansoMin; choques = conf; agora = d.now
+                comps = d.comps; sono = if (d.sono) Livre.sono(lista, semana.ms(), semana.plusDays(7).ms()) else emptyList()
                 onPlantao = { a.editar(it) }
+                onCompromisso = { a.editarCompromisso(it) }
                 onDia = { dd -> diaSel = dd; a.abrirDia(dd) }
             })
             v.addView(card)
             val ini = semana.ms(); val fim = semana.plusDays(7).ms()
             val trab = lista.filter { it.inicio in ini until fim }
-            val livre = Livre.janelas(lista, ini, fim, d.descansoMin).sumOf { it.fim - it.ini } / MIN
+            val livre = Livre.janelas(lista, ini, fim, d.descansoMin, d.extras(ini, fim)).sumOf { it.fim - it.ini } / MIN
             v.addView(legenda(trab, conf), ui.lp(top = 4))
             v.addView(estatisticas(listOf(trab.size.toString() to "plantões", horas(trab.sumOf { it.durMin.toLong() }) to "de trabalho", horasCurto(livre) to "livres")), ui.lp(top = 8))
         } else {
             card.addView(MonthView(ui.c, pal).apply {
                 mesAtual = mes; dados = lista; descansoMin = d.descansoMin; choques = conf; selecionado = diaSel
+                comps = d.comps; comSono = d.sono
                 onDia = { dd -> diaSel = dd; if (YearMonth.from(dd) != mes) mes = YearMonth.from(dd); a.redesenhar(); a.abrirDia(dd) }
             }, android.widget.FrameLayout.LayoutParams(MATCH, WRAP).apply { setMargins(ui.dp(4), ui.dp(4), ui.dp(4), ui.dp(4)) })
             v.addView(card)
@@ -495,6 +576,8 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
         ps.map { it.local }.distinct().sorted().forEach { g.addView(item(it, corDo(it))) }
         if (ps.any { it.id in conf }) g.addView(item("Choque de horário", pal.choque))
         if (ps.any { it.avulso }) g.addView(item("Avulso (contorno tracejado)", pal.avulso))
+        g.addView(item("Compromisso", Compromisso.cor("Pessoal")))
+        g.addView(item("Sono", 0xFFA5B4FC.toInt()))
         g.addView(item("Livre", pal.livre))
         return g
     }
@@ -504,7 +587,7 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
         val doDia = d.ativos.filter { it.inicio < de && it.fim > ds }
         v.addView(ui.secao(diaLongo(dia), if (doDia.isEmpty()) null else horas(doDia.sumOf { it.durMin.toLong() })))
         if (doDia.isEmpty()) { v.addView(livreCard(Janela(ds, de, null, null), "Dia inteiro livre")); return }
-        val js = Livre.janelas(d.ativos, ds, de, d.descansoMin).filter { it.min >= 30 }
+        val js = Livre.janelas(d.ativos, ds, de, d.descansoMin, d.extras(ds - DAY, de + DAY)).filter { it.min >= 30 }
         val eventos = doDia.map { maxOf(it.inicio, ds) to (it as Any) } + js.map { it.ini to (it as Any) }
         for ((_, e) in eventos.sortedBy { it.first }) {
             if (e is Plantao) v.addView(itemRow(e, e.id in conf, d.now)) else if (e is Janela) v.addView(livreCard(e))
@@ -512,38 +595,111 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
     }
 
     // ======================= LIVRES =======================
-    internal fun livresConteudo(v: LinearLayout, d: Dados) {
-        v.addView(ui.tv("Intervalos sem plantão nos próximos 30 dias", 14f, pal.mute), ui.lp(bottom = 10))
+    // ======================= HORAS LIVRES =======================
+    fun livres(d: Dados): View {
+        preparar(d)
+        val v = ui.col()
+        val desc = listOfNotNull("plantões", if (d.descansoMin > 0) "descanso de ${d.descansoMin / 60} h" else null,
+            if (d.sono) "sono 23h–06h" else null, if (d.comps.isNotEmpty()) "compromissos" else null).joinToString(", ")
+        v.addView(ui.cabecalho("Horas livres", "Já descontados: $desc") { a.irPara(5) })
+
+        v.addView(escolhas(listOf(7, 14, 30), livDias, { "$it dias" }) { livDias = it; a.redesenhar() }, ui.lp(bottom = 8))
+        val hoje = d.now.ldt().toLocalDate()
+        val ate = hoje.plusDays(livDias.toLong()).ms()
+        val js = Livre.porDia(Livre.janelas(d.ativos, d.now, ate, d.descansoMin, d.extras(d.now - DAY, ate + DAY)))
+        val uteis = js.filter { it.min >= d.minLivreH * 60L }
+        val total = uteis.sumOf { it.min }
+        val maior = uteis.maxByOrNull { it.min }
+
+        // resumo
+        val card = ui.card(raio = 22f)
+        card.setCardBackgroundColor(0); card.strokeWidth = 0; card.cardElevation = ui.dpf(4f)
+        val c = ui.col(20, 20)
+        c.background = android.graphics.drawable.GradientDrawable(android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+            intArrayOf(0xFF059669.toInt(), 0xFF065F46.toInt())).apply { cornerRadius = ui.dpf(22f) }
+        val branco = android.graphics.Color.WHITE; val branco2 = 0xCCFFFFFF.toInt()
+        c.addView(ui.tv("Tempo livre nos próximos $livDias dias", 13f, branco2, 500))
+        c.addView(ui.tv(horas(total), 40f, branco, 700, num = true), ui.lp(top = 4))
+        val linha = ui.lin(Gravity.TOP)
+        fun bloco(t: String, s2: String) = ui.col().apply { addView(ui.tv(t, 17f, branco, 700, num = true)); addView(ui.tv(s2, 12f, branco2, 500), ui.lp(top = 2)) }
+        linha.addView(bloco(horasCurto(total / livDias), "por dia, em média"), ui.lp(0, WRAP, peso = 1f))
+        linha.addView(bloco(maior?.let { horasCurto(it.min) } ?: "–", maior?.let { "maior bloco · ${diaCurto(it.ini)}" } ?: "maior bloco"), ui.lp(0, WRAP, peso = 1f))
+        linha.addView(bloco(uteis.size.toString(), "blocos de ${d.minLivreH} h+"), ui.lp(0, WRAP, peso = 1f))
+        c.addView(linha, ui.lp(top = 14))
+        c.addView(MaterialButton(ui.c).apply {
+            text = "Exportar para o app de estudos"; isAllCaps = false
+            backgroundTintList = android.content.res.ColorStateList.valueOf(branco); setTextColor(0xFF065F46.toInt())
+            setOnClickListener { a.exportarLivres() }
+        }, ui.lp(top = 16))
+        c.addView(ui.tv("PDF, planilha ou calendário (.ics) com cada bloco livre", 12f, branco2), ui.lp(top = 2))
+        card.addView(c)
+        v.addView(card)
+
+        // filtros
         val filtros = ui.card()
-        val f = ui.col(16, 14)
-        f.addView(ui.tv("Intervalo mínimo", 13f, pal.mute, 500))
-        f.addView(escolhas(listOf(2, 4, 6, 12, 24), d.minLivreH) { a.mudarFiltroLivre(it, null) }, ui.lp(top = 6, bottom = 10))
-        f.addView(ui.tv("Descanso após cada plantão", 13f, pal.mute, 500))
-        f.addView(escolhas(listOf(0, 4, 6, 8, 12), d.descansoMin / 60) { a.mudarFiltroLivre(null, it) }, ui.lp(top = 6))
-        filtros.addView(f)
+        val fl = ui.col(16, 14)
+        fl.addView(ui.tv("Bloco mínimo", 13f, pal.mute, 500))
+        fl.addView(escolhas(listOf(1, 2, 3, 4, 6), d.minLivreH) { a.mudarFiltroLivre(it, null) }, ui.lp(top = 6, bottom = 10))
+        fl.addView(ui.tv("Descanso depois de cada plantão", 13f, pal.mute, 500))
+        fl.addView(escolhas(listOf(0, 4, 6, 8, 12), d.descansoMin / 60) { a.mudarFiltroLivre(null, it) }, ui.lp(top = 6, bottom = 6))
+        val sw = com.google.android.material.materialswitch.MaterialSwitch(ui.c).apply { isChecked = d.sono; setOnCheckedChangeListener { _, x -> a.alternarSono(x) } }
+        val rs = ui.lin()
+        val ts = ui.col()
+        ts.addView(ui.tv("Descontar o sono (23h às 06h)", 15f, pal.ink, 500))
+        ts.addView(ui.tv("Só nas noites em que você não está de plantão", 12f, pal.mute), ui.lp(top = 2))
+        rs.addView(ts, ui.lp(0, WRAP, peso = 1f)); rs.addView(sw)
+        fl.addView(rs, ui.lp(top = 4))
+        filtros.addView(fl)
         v.addView(filtros)
 
-        val ate = d.now.ldt().toLocalDate().plusDays(31).ms()
-        val js = Livre.janelas(d.ativos, d.now, ate, d.descansoMin).filter { it.min >= d.minLivreH * 60L }
-        val total = js.sumOf { it.min }
-        val maior = js.maxByOrNull { it.min }
-        v.addView(estatisticas(listOf(
-            horasCurto(total) to "livres no total",
-            js.size.toString() to "intervalos",
-            (maior?.let { horasCurto(it.min) } ?: "–") to "o maior",
-        )), ui.lp(top = 4))
-        if (js.isEmpty()) { v.addView(vazioGrande("Nenhum intervalo desse tamanho", "Diminua o intervalo mínimo acima.")); return }
-        for ((dia, lista) in js.groupBy { it.ini.ldt().toLocalDate() }) {
-            v.addView(ui.secao(diaCurto(dia)))
-            lista.forEach { v.addView(livreCard(it)) }
+        // dia a dia
+        val conf = Store.conflitos(d.ativos)
+        for (i in 0 until livDias) {
+            val dia = hoje.plusDays(i.toLong())
+            val ds = dia.ms(); val de = dia.plusDays(1).ms()
+            val doDia = uteis.filter { it.ini >= ds && it.ini < de }
+            val tot = doDia.sumOf { it.min }
+            val cd = ui.card(raio = 18f)
+            val cv = ui.col(16, 14)
+            val topo = ui.lin()
+            val rel = when (i) { 0 -> "Hoje · "; 1 -> "Amanhã · "; else -> "" }
+            topo.addView(ui.tv(rel + diaCurto(dia), 16f, pal.ink, 600), ui.lp(0, WRAP, peso = 1f))
+            topo.addView(ui.tv(if (tot > 0) "${horas(tot)} livres" else "sem tempo livre", 15f, if (tot > 0) pal.livreTexto else pal.mute, 700, num = true))
+            cv.addView(topo)
+            // barra das 24 h
+            val segs = mutableListOf<DiaBarra.Seg>()
+            for (j in js) segs += DiaBarra.Seg(j.ini, j.fim, if (j.min >= d.minLivreH * 60L) pal.livre else 0xFFA7F3D0.toInt())
+            if (d.sono) Livre.sono(d.ativos, ds - DAY, de + DAY).forEach { segs += DiaBarra.Seg(it[0], it[1], 0xFFC7D2FE.toInt()) }
+            if (d.descansoMin > 0) d.ativos.forEach { segs += DiaBarra.Seg(it.fim, it.fim + d.descansoMin * MIN, 0xFFE2E8F0.toInt()) }
+            d.comps.forEach { segs += DiaBarra.Seg(it.inicio, it.fim, Compromisso.cor(it.categoria)) }
+            d.ativos.forEach { segs += DiaBarra.Seg(it.inicio, it.fim, if (it.id in conf) pal.choque else corDo(it.local)) }
+            cv.addView(DiaBarra(ui.c, pal).apply { this.dia = dia; this.segs = segs }, ui.lp(top = 12))
+            // blocos livres, grandes e tocáveis
+            for (j in doDia) {
+                val b = ui.lin()
+                b.background = ui.fundo(pal.livreFundo, 14f, ColorUtils.setAlphaComponent(pal.livre, 90))
+                b.setPadding(ui.dp(16), ui.dp(14), ui.dp(16), ui.dp(14))
+                val fimTxt = if (j.fim == de) "24:00" else hm(j.fim)
+                val tt = ui.col()
+                tt.addView(ui.tv("${hm(j.ini)} → $fimTxt", 20f, pal.ink, 700, num = true))
+                val ctx = listOfNotNull(j.antes?.let { "depois de ${abrev(it.local)}" }, j.depois?.let { "antes de ${abrev(it.local)}" })
+                tt.addView(ui.tv(if (ctx.isEmpty()) "toque para encaixar algo" else ctx.joinToString(" · ") + " · toque para encaixar", 12f, pal.mute), ui.lp(top = 2))
+                b.addView(tt, ui.lp(0, WRAP, peso = 1f))
+                b.addView(ui.tv(horas(j.min), 20f, pal.livreTexto, 700, num = true))
+                b.setOnClickListener { a.editarCompromisso(null, j.ini) }
+                cv.addView(b, ui.lp(top = 10))
+            }
+            cd.addView(cv)
+            v.addView(cd)
         }
+        return v
     }
 
-    internal fun escolhas(vals: List<Int>, sel: Int, cb: (Int) -> Unit): View {
+    internal fun escolhas(vals: List<Int>, sel: Int, rotulo: ((Int) -> String)? = null, cb: (Int) -> Unit): View {
         val g = ChipGroup(ui.c).apply { isSingleSelection = true; isSelectionRequired = true; chipSpacingHorizontal = ui.dp(8) }
         for (x in vals) {
             val ch = android.view.LayoutInflater.from(ui.c).inflate(R.layout.chip_filtro, g, false) as Chip
-            ch.text = if (x == 0) "Nenhum" else "$x h"
+            ch.text = rotulo?.invoke(x) ?: if (x == 0) "Nenhum" else "$x h"
             ch.isChecked = x == sel
             ch.setOnClickListener { if (x != sel) cb(x) }
             g.addView(ch)
@@ -606,10 +762,15 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
             " · toque num plantão para editar", 13f, pal.mute), ui.lp(top = 4))
         topo.addView(t, ui.lp(0, WRAP, peso = 1f))
         v.addView(topo, ui.lp(top = 8, bottom = 12))
-        val js = Livre.janelas(d.ativos, ds, de, d.descansoMin).filter { it.min >= 60 }
-        val eventos = doDia.map { maxOf(it.inicio, ds) to (it as Any) } + js.map { it.ini to (it as Any) }
+        val js = Livre.janelas(d.ativos, ds, de, d.descansoMin, d.extras(ds - DAY, de + DAY)).filter { it.min >= 60 }
+        val compsDia = d.comps.filter { it.inicio < de && it.fim > ds }
+        val eventos = doDia.map { maxOf(it.inicio, ds) to (it as Any) } + js.map { it.ini to (it as Any) } + compsDia.map { maxOf(it.inicio, ds) to (it as Any) }
         for ((_, e) in eventos.sortedBy { it.first }) {
-            if (e is Plantao) v.addView(itemRow(e, e.id in conf, d.now)) else if (e is Janela) v.addView(livreCard(e))
+            when (e) {
+                is Plantao -> v.addView(itemRow(e, e.id in conf, d.now))
+                is Janela -> v.addView(livreCard(e))
+                is Compromisso -> v.addView(compromissoRow(e, d.now))
+            }
         }
         val primeiraLivre = js.firstOrNull()?.ini ?: dia.atTime(7, 0).ms()
         val novo = com.google.android.material.button.MaterialButton(ui.c).apply {
@@ -619,7 +780,11 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
                 a.editar(null, (if (l.minute == 0) l else l.truncatedTo(java.time.temporal.ChronoUnit.HOURS).plusHours(1)).ms())
             }
         }
-        v.addView(novo, ui.lp(top = 8, bottom = 16))
+        v.addView(novo, ui.lp(top = 8))
+        v.addView(MaterialButton(ui.c, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            text = "+ Compromisso neste dia"; isAllCaps = false
+            setOnClickListener { a.editarCompromisso(null, primeiraLivre) }
+        }, ui.lp(top = 4, bottom = 16))
         return v
     }
 
@@ -640,6 +805,7 @@ class Telas(internal val ui: Ui, internal val a: Acoes) {
     fun ajustes(d: Dados, temaAtual: String): View {
         tickers.clear()
         val v = ui.col()
+        v.addView(ui.voltar { a.voltar() })
         v.addView(ui.cabecalho("Ajustes"))
 
         v.addView(ui.secao("Aparência"))

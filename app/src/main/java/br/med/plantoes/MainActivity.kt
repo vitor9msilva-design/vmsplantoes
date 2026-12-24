@@ -296,6 +296,11 @@ class MainActivity : AppCompatActivity(), Acoes {
                 .setPositiveButton("OK", null).show()
             return@registerForActivityResult
         }
+        // locais de trabalho que vieram da página (sem sobrescrever os que já existem)
+        val existentes = Regras.locais(this).map { it.lowercase(PT) }.toSet()
+        val locaisNovos = Store.lerLocais(txt).filter { it.first.lowercase(PT) !in existentes }
+        locaisNovos.forEach { (n, r) -> Regras.salvar(this, n, r) }
+        if (locaisNovos.isNotEmpty()) Toast.makeText(this, "Locais adicionados: " + locaisNovos.joinToString { it.first }, Toast.LENGTH_LONG).show()
         receberLista(novos, Store.lerFixos(txt))
     }
 
@@ -311,17 +316,23 @@ class MainActivity : AppCompatActivity(), Acoes {
         scroll = findViewById(R.id.scroll)
         fab = findViewById(R.id.fab)
         nav = findViewById(R.id.nav)
-        fab.setOnClickListener { editar(null) }
+        fab.setOnClickListener { if (fabCompromisso()) editarCompromisso(null) else editar(null) }
         scroll.setOnScrollChangeListener { _: NestedScrollView, _: Int, y: Int, _: Int, oy: Int ->
             if (y > oy + 8 && fab.isExtended) fab.shrink() else if (y < oy - 8 && !fab.isExtended) fab.extend()
         }
-        nav.selectedItemId = listOf(R.id.t_inicio, R.id.t_agenda, R.id.t_cal, R.id.t_ganhos, R.id.t_ajustes)[tab]
+        if (tab in 0..4) nav.selectedItemId = ABAS[tab]
         nav.setOnItemSelectedListener {
-            val nova = when (it.itemId) { R.id.t_inicio -> 0; R.id.t_agenda -> 1; R.id.t_cal -> 2; R.id.t_ganhos -> 3; else -> 4 }
+            val nova = ABAS.indexOf(it.itemId).coerceAtLeast(0)
             if (nova != tab) { tab = nova; render(true); scroll.scrollTo(0, 0) }
             true
         }
-        nav.setOnItemReselectedListener { scroll.smoothScrollTo(0, 0) }
+        nav.setOnItemReselectedListener { if (tab == 5) { tab = ABAS.indexOf(it.itemId); render(true) } else scroll.smoothScrollTo(0, 0) }
+        // voltar do celular: dos Ajustes volta para a aba de onde veio
+        onBackPressedDispatcher.addCallback(this, object : androidx.activity.OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() {
+                if (tab == 5) voltar() else { isEnabled = false; onBackPressedDispatcher.onBackPressed(); isEnabled = true }
+            }
+        })
 
         Alarms.canal(this)
         // apaga notificações antigas que ainda estejam na barra (as versões anteriores podiam repetir a vibração)
@@ -368,11 +379,18 @@ class MainActivity : AppCompatActivity(), Acoes {
 
     override fun onPause() { handler.removeCallbacks(tick); super.onPause() }
 
+    /** Abas da barra de baixo; a 5 (Ajustes) abre pela engrenagem no topo. */
+    private val ABAS = listOf(R.id.t_inicio, R.id.t_agenda, R.id.t_cal, R.id.t_livres, R.id.t_ganhos)
+    private var abaAnterior = 0
+
+    /** No botão flutuante: compromisso (na aba Compromissos e em Horas livres) ou plantão. */
+    private fun fabCompromisso() = (tab == 1 && telas.agModo == 1) || tab == 3
+
     private fun dados() = Dados(
         lista = itens.toList(),
         now = System.currentTimeMillis(),
         descansoMin = Store.descansoMin(this),
-        minLivreH = Store.prefs(this).getInt("minLivreH", 6),
+        minLivreH = Store.prefs(this).getInt("minLivreH", 2).coerceIn(1, 6),
         faltas = faltas(),
         volMax = Store.prefs(this).getBoolean("volMax", true),
         versao = Atualizador.nomeVersao(this),
@@ -383,6 +401,8 @@ class MainActivity : AppCompatActivity(), Acoes {
         metaMes = Fixos.metaMes(this),
         bloqueio = Store.prefs(this).getBoolean("bloqueio", false),
         series = Series.todas(this),
+        comps = Compromissos.todos(this).toList(),
+        sono = Store.prefs(this).getBoolean("sono", true),
     )
 
     /** Redesenha a aba atual. Com `animar`, o conteúdo entra deslizando de leve (troca de aba). */
@@ -392,13 +412,15 @@ class MainActivity : AppCompatActivity(), Acoes {
             0 -> telas.inicio(d)
             1 -> telas.agenda(d)
             2 -> telas.calendario(d)
-            3 -> telas.financeiro(d)
+            3 -> telas.livres(d)
+            4 -> telas.financeiro(d)
             else -> telas.ajustes(d, Temas.atual(this).id)
         }
         box.removeAllViews()
         box.addView(v)
         box.addView(View(this), ui.lp(h = ui.dp(96)))
-        if (tab == 4) fab.hide() else fab.show()
+        if (tab == 5 || tab == 4) fab.hide() else fab.show()
+        fab.text = if (fabCompromisso()) "Compromisso" else "Plantão"
         if (animar) {
             box.alpha = 0f; box.translationY = ui.dpf(10f)
             box.animate().alpha(1f).translationY(0f).setDuration(200).setInterpolator(DecelerateInterpolator()).start()
@@ -409,7 +431,161 @@ class MainActivity : AppCompatActivity(), Acoes {
     override fun redesenhar() = render(false)
 
     override fun irPara(aba: Int) {
-        nav.selectedItemId = listOf(R.id.t_inicio, R.id.t_agenda, R.id.t_cal, R.id.t_ganhos, R.id.t_ajustes)[aba]
+        if (aba == 5) { if (tab != 5) abaAnterior = tab; tab = 5; render(true); scroll.scrollTo(0, 0) }
+        else nav.selectedItemId = ABAS[aba]
+    }
+
+    override fun voltar() { tab = abaAnterior; nav.selectedItemId = ABAS[tab]; render(true); scroll.scrollTo(0, 0) }
+
+    override fun alternarSono(ligar: Boolean) { Store.prefs(this).edit().putBoolean("sono", ligar).apply(); render(false) }
+
+    // ---------- compromissos ----------
+    override fun editarCompromisso(c: Compromisso?, preset: Long?) {
+        fecharDia()
+        val sheet = BottomSheetDialog(this)
+        val v = ui.col(20, 8)
+        var ini: LocalDateTime = (c?.inicio ?: preset ?: LocalDate.now().plusDays(1).atTime(9, 0).ms()).ldt().withSecond(0).withNano(0)
+        if (c == null && preset != null && ini.minute != 0) ini = ini.withMinute(0).plusHours(1)
+        v.addView(ui.tv(if (c == null) "Novo compromisso" else "Editar compromisso", 22f, pal.ink, 700), ui.lp(top = 8, bottom = 4))
+        val titulo = TextInputEditText(this).apply { setText(c?.titulo ?: ""); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES }
+        v.addView(campo("O que é (ex.: Estudar cardiologia)", titulo))
+        val cat = MaterialAutoCompleteTextView(this).apply {
+            inputType = InputType.TYPE_NULL; setSimpleItems(Compromisso.CATEGORIAS.toTypedArray()); setText(c?.categoria ?: "Estudo", false)
+        }
+        v.addView(campo("Tipo", cat, true))
+        val data = TextInputEditText(this).apply { isFocusable = false; isCursorVisible = false }
+        val hora = TextInputEditText(this).apply { isFocusable = false; isCursorVisible = false }
+        fun atualiza() { data.setText(diaCurto(ini.toLocalDate())); hora.setText("%02d:%02d".format(ini.hour, ini.minute)) }
+        atualiza()
+        data.setOnClickListener {
+            val sel = ini.toLocalDate().atStartOfDay().toInstant(ZoneOffset.UTC).toEpochMilli()
+            val dp = MaterialDatePicker.Builder.datePicker().setTitleText("Data").setSelection(sel).build()
+            dp.addOnPositiveButtonClickListener { ms -> ini = LocalDateTime.of(Instant.ofEpochMilli(ms).atZone(ZoneOffset.UTC).toLocalDate(), ini.toLocalTime()); atualiza() }
+            dp.show(supportFragmentManager, "dataC")
+        }
+        hora.setOnClickListener {
+            val tp = MaterialTimePicker.Builder().setTimeFormat(TimeFormat.CLOCK_24H).setHour(ini.hour).setMinute(ini.minute).setTitleText("Início").build()
+            tp.addOnPositiveButtonClickListener { ini = ini.withHour(tp.hour).withMinute(tp.minute); atualiza() }
+            tp.show(supportFragmentManager, "horaC")
+        }
+        val r1 = ui.lin(Gravity.TOP)
+        r1.addView(campo("Data", data).apply { layoutParams = ui.lp(0, WRAP, top = 12, peso = 1.4f) })
+        r1.addView(campo("Início", hora).apply { layoutParams = ui.lp(0, WRAP, top = 12, start = 10, peso = 1f) })
+        v.addView(r1)
+        val durs = listOf(30, 60, 90, 120, 180, 240, 300, 360, 480)
+        val durAtual = c?.durMin ?: 120
+        val opcoes = (durs + durAtual).distinct().sorted()
+        val dur = MaterialAutoCompleteTextView(this).apply {
+            inputType = InputType.TYPE_NULL; setSimpleItems(opcoes.map { horas(it.toLong()) }.toTypedArray()); setText(horas(durAtual.toLong()), false)
+        }
+        v.addView(campo("Duração", dur, true))
+        val reps = listOf("Não repetir" to 0, "Toda semana · 4 vezes" to 4, "Toda semana · 8 vezes" to 8, "Toda semana · 12 vezes" to 12)
+        val rep = MaterialAutoCompleteTextView(this).apply { inputType = InputType.TYPE_NULL; setSimpleItems(reps.map { it.first }.toTypedArray()); setText(reps[0].first, false) }
+        if (c == null) v.addView(campo("Repetir", rep, true))
+        val obs = TextInputEditText(this).apply { setText(c?.obs ?: ""); inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES }
+        v.addView(campo("Observações (opcional)", obs))
+        v.addView(ui.tv("Compromissos aparecem no calendário e saem das horas livres. Não geram alarme.", 12f, pal.mute), ui.lp(top = 8))
+
+        val botoes = ui.lin(); botoes.gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        if (c != null) botoes.addView(MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "Excluir"; isAllCaps = false; setTextColor(pal.choque); setOnClickListener { sheet.dismiss(); excluirCompromisso(c) }
+        }, ui.lp(0, WRAP, peso = 1f))
+        val cancelar = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply { text = "Cancelar"; isAllCaps = false }
+        val salvar = MaterialButton(this).apply { text = "Salvar"; isAllCaps = false; minWidth = ui.dp(120) }
+        botoes.addView(cancelar); botoes.addView(salvar, ui.lp(WRAP, WRAP, start = 8))
+        v.addView(botoes, ui.lp(top = 16, bottom = 16))
+        cancelar.setOnClickListener { sheet.dismiss() }
+        salvar.setOnClickListener {
+            val t = titulo.text.toString().trim().ifEmpty { cat.text.toString() }
+            val dm = opcoes.firstOrNull { horas(it.toLong()) == dur.text.toString() } ?: 120
+            if (c != null) Compromissos.salvar(this, listOf(c.copy(titulo = t, inicio = ini.ms(), durMin = dm, categoria = cat.text.toString(), obs = obs.text.toString().trim())))
+            else {
+                val n = reps.firstOrNull { it.first == rep.text.toString() }?.second ?: 0
+                Compromissos.salvar(this, (0 until maxOf(1, n)).map { i ->
+                    Compromisso(titulo = t, inicio = ini.plusWeeks(i.toLong()).ms(), durMin = dm, categoria = cat.text.toString(), obs = obs.text.toString().trim())
+                })
+            }
+            sheet.dismiss(); render(false)
+        }
+        val sv = NestedScrollView(this); sv.addView(v)
+        sheet.setContentView(sv)
+        sheet.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        sheet.behavior.skipCollapsed = true
+        sheet.show()
+    }
+
+    override fun excluirCompromisso(c: Compromisso) {
+        fecharDia()
+        Compromissos.remover(this, setOf(c.id)); render(false)
+        Snackbar.make(box, "\"${c.titulo}\" excluído", 8000).setAction("Desfazer") { Compromissos.salvar(this, listOf(c)); render(false) }
+            .apply { if (fab.isShown) setAnchorView(fab) }.show()
+    }
+
+    // ---------- meta própria de um local ----------
+    override fun editarMetaLocal(local: String) {
+        val r = Regras.de(this, local)
+        val v = ui.col(20, 4)
+        v.addView(ui.tv("Meta em R$ por hora só para $local. Deixe vazio para usar a meta geral (${brl0(Regras.meta(this))}/h).", 14f, pal.mute), ui.lp(top = 4))
+        val m = numero("R$/h", if (r.metaHora > 0) fmtNum(r.metaHora) else "", true)
+        v.addView(campo("Meta deste local (R$ por hora)", m))
+        MaterialAlertDialogBuilder(this).setTitle("Meta · $local").setView(v)
+            .setPositiveButton("Salvar") { _, _ -> Regras.salvar(this, local, r.copy(metaHora = txt2num(m.text))); render(false) }
+            .setNeutralButton("Usar a geral") { _, _ -> Regras.salvar(this, local, r.copy(metaHora = 0.0)); render(false) }
+            .setNegativeButton("Cancelar", null).show()
+    }
+
+    // ---------- exportar horas livres (PDF, planilha, calendário) ----------
+    private var exportLivres: Triple<String, Long, Long>? = null
+    private val salvarLivres = registerForActivityResult(ActivityResultContracts.CreateDocument("*/*")) { uri ->
+        val (fmt, de, ate) = exportLivres ?: return@registerForActivityResult
+        if (uri == null) return@registerForActivityResult
+        try {
+            val d = dados()
+            val blocos = Exportar.blocos(d, de, ate)
+            contentResolver.openOutputStream(uri)!!.use { out ->
+                when (fmt) {
+                    "pdf" -> Exportar.pdf(this, d, blocos, de, ate, out)
+                    "csv" -> out.write(Exportar.csv(blocos).toByteArray(Charsets.UTF_8))
+                    else -> out.write(Exportar.ics(blocos).toByteArray(Charsets.UTF_8))
+                }
+            }
+            Snackbar.make(box, "Arquivo salvo com ${pl(blocos.size, "bloco livre", "blocos livres")}. Abra no seu app de estudos.", Snackbar.LENGTH_LONG).show()
+        } catch (_: Exception) { Toast.makeText(this, "Não foi possível salvar o arquivo.", Toast.LENGTH_LONG).show() }
+    }
+
+    override fun exportarLivres() {
+        val hoje = LocalDate.now()
+        val periodos = listOf(
+            "Próximos 7 dias" to (hoje to hoje.plusDays(7)), "Próximos 14 dias" to (hoje to hoje.plusDays(14)),
+            "Próximos 30 dias" to (hoje to hoje.plusDays(30)),
+            "Este mês" to (hoje to hoje.withDayOfMonth(1).plusMonths(1)),
+            "Próximo mês" to (hoje.withDayOfMonth(1).plusMonths(1) to hoje.withDayOfMonth(1).plusMonths(2)),
+        )
+        val formatos = listOf("PDF (para ler ou imprimir)" to "pdf", "Planilha CSV (Excel, Notion, Sheets)" to "csv", "Calendário .ics (Google Agenda e apps de estudo)" to "ics")
+        var p = 0; var f = 0
+        val v = ui.col(20, 4)
+        v.addView(ui.tv("Blocos de ${Store.prefs(this).getInt("minLivreH", 2).coerceIn(1, 6)} h ou mais, já sem plantões, descanso" +
+            (if (Store.prefs(this).getBoolean("sono", true)) ", sono (23h–06h)" else "") + " e compromissos.", 14f, pal.mute), ui.lp(top = 4, bottom = 8))
+        v.addView(ui.tv("Período", 13f, pal.ink2, 600))
+        v.addView(android.widget.RadioGroup(this).apply {
+            periodos.forEachIndexed { i, (t, _) -> addView(com.google.android.material.radiobutton.MaterialRadioButton(this@MainActivity).apply { text = t; id = 100 + i; isChecked = i == 0 }) }
+            setOnCheckedChangeListener { _, id -> p = id - 100 }
+        })
+        v.addView(ui.tv("Formato", 13f, pal.ink2, 600), ui.lp(top = 8))
+        v.addView(android.widget.RadioGroup(this).apply {
+            formatos.forEachIndexed { i, (t, _) -> addView(com.google.android.material.radiobutton.MaterialRadioButton(this@MainActivity).apply { text = t; id = 200 + i; isChecked = i == 0 }) }
+            setOnCheckedChangeListener { _, id -> f = id - 200 }
+        })
+        val sv = NestedScrollView(this); sv.addView(v)
+        MaterialAlertDialogBuilder(this).setTitle("Exportar horas livres").setView(sv)
+            .setPositiveButton("Exportar") { _, _ ->
+                val (a, b) = periodos[p].second
+                val ini = maxOf(System.currentTimeMillis(), a.ms())
+                val fmt = formatos[f].second
+                exportLivres = Triple(fmt, ini, b.ms())
+                salvarLivres.launch("horas-livres-${a}.${fmt}")
+            }
+            .setNegativeButton("Cancelar", null).show()
     }
 
     override fun testarAlarme() {
@@ -1166,8 +1342,8 @@ class MainActivity : AppCompatActivity(), Acoes {
         val tem = itens.map(chave).toSet()
         val faltam = novos.filter { chave(it) !in tem }
         MaterialAlertDialogBuilder(this).setTitle("Receber ${novos.size} plantões da página")
-            .setMessage("O app tem ${itens.size} plantões agora.\n\n• Substituir: o app fica igual à página (o que você apagou na página some daqui também).\n• Só adicionar novos: junta ${faltam.size} plantões que ainda não estão no app.")
-            .setPositiveButton("Substituir") { _, _ ->
+            .setMessage("O app tem ${itens.size} plantões agora.\n\n• Só adicionar novos: junta ${faltam.size} plantões que ainda não estão no app (os seus continuam).\n• Substituir tudo: APAGA os plantões do app e deixa igual à página.\n• Cancelar: não mexe nos plantões (locais e salário que vieram já foram adicionados).")
+            .setPositiveButton("Substituir tudo") { _, _ ->
                 Store.substituir(this, novos); render(false)
                 Toast.makeText(this, "Agenda atualizada: ${novos.size} plantões. Alarmes reagendados.", Toast.LENGTH_LONG).show()
             }

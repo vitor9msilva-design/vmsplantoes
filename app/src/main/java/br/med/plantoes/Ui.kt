@@ -74,12 +74,22 @@ class Ui(val c: Context, val pal: Pal) {
     }
 
     /** Título de tela: data pequena em cima e nome grande. */
-    fun cabecalho(titulo: String, sub: String? = null): View {
+    fun cabecalho(titulo: String, sub: String? = null, acao: (() -> Unit)? = null): View {
+        val r = lin(Gravity.TOP)
         val v = col()
         v.addView(tv(titulo, 30f, pal.ink, 700))
         if (sub != null) v.addView(tv(sub, 14f, pal.mute, 400), lp(top = 6))
-        v.layoutParams = lp(top = 8, bottom = 18)
-        return v
+        r.addView(v, lp(0, WRAP, peso = 1f))
+        // engrenagem: abre os Ajustes
+        if (acao != null) r.addView(icone(R.drawable.ic_ajustes, "Ajustes", pal.ink2, acao).apply {
+            background = fundo(pal.surface, 22f, pal.line)
+        }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        r.layoutParams = lp(top = 8, bottom = 18)
+        return r
+    }
+
+    fun voltar(onClick: () -> Unit): View = icone(R.drawable.ic_ant, "Voltar", pal.ink2, onClick).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginStart = -dp(10) }
     }
 
     fun secao(t: String, direita: String? = null): View {

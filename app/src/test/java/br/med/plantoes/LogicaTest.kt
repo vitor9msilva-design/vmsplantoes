@@ -154,3 +154,48 @@ class RegraTest {
         assertTrue(!Regra().configurada)
     }
 }
+
+class SonoELivresTest {
+    private fun p(d: String, h: Int, dur: Int, local: String = "A") =
+        Plantao(local = local, inicio = LocalDate.parse(d).atTime(h, 0).ms(), durMin = dur * 60)
+
+    @Test fun sonoSoNasNoitesSemPlantao() {
+        // segunda tem noturno 19h–07h: nessa noite não há sono; nas outras, 23h–06h
+        val l = listOf(p("2027-01-04", 19, 12))
+        val sono = Livre.sono(l, LocalDate.parse("2027-01-04").ms(), LocalDate.parse("2027-01-06").ms())
+        val inicios = sono.map { it[0].ldt().toString() }
+        assertTrue("2027-01-04T23:00" !in inicios)
+        assertTrue("2027-01-05T23:00" in inicios)
+        assertTrue("2027-01-03T23:00" in inicios)   // madrugada de segunda, antes do plantão
+    }
+
+    @Test fun livreDescontaSonoECompromisso() {
+        val dia = LocalDate.parse("2027-01-06")
+        val c = Compromisso(titulo = "Estudo", inicio = dia.atTime(14, 0).ms(), durMin = 120)
+        val ex = Livre.extras(emptyList(), listOf(c), dia.ms() - DAY, dia.plusDays(1).ms() + DAY, true)
+        // 24 h − sono (00–06 e 23–24 = 7 h) − estudo (2 h) = 15 h
+        assertEquals(15 * 60L, Livre.livreNoDia(emptyList(), dia, 0, ex))
+    }
+
+    @Test fun divideNaMeiaNoite() {
+        val j = Janela(LocalDate.parse("2027-01-06").atTime(20, 0).ms(), LocalDate.parse("2027-01-07").atTime(10, 0).ms(), null, null)
+        val ps = Livre.porDia(listOf(j))
+        assertEquals(listOf(240L, 600L), ps.map { it.min })
+    }
+
+    @Test fun salarioCasaPeloNome() {
+        val semLocal = RendaFixa(nome = "XYZ (contrato)", valor = 1.0, desde = "2026-12")
+        assertTrue(Fixos.casa("XYZ", semLocal)); assertTrue(Fixos.casa("xyz", semLocal)); assertTrue(!Fixos.casa("XY", semLocal))
+        val comLocal = RendaFixa(nome = "Contrato", valor = 1.0, desde = "2026-12", local = "Hospital B")
+        assertTrue(Fixos.casa("hospital b", comLocal)); assertTrue(!Fixos.casa("Hospital", comLocal))
+        assertEquals(setOf("XYZ"), Fixos.locaisDoSalario(listOf("XYZ", "Outro"), listOf(semLocal)))
+    }
+
+    @Test fun exportaCsvEIcs() {
+        val j = Janela(LocalDate.parse("2027-01-06").atTime(8, 0).ms(), LocalDate.parse("2027-01-06").atTime(12, 30).ms(), null, null)
+        val csv = Exportar.csv(listOf(j))
+        assertTrue(csv.contains("06/01/2027;quarta-feira;08:00;12:30;270;4,50"))
+        val ics = Exportar.ics(listOf(j))
+        assertTrue(ics.contains("DTSTART:20270106T080000") && ics.contains("DTEND:20270106T123000") && ics.trim().endsWith("END:VCALENDAR"))
+    }
+}

@@ -14,7 +14,9 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.time.temporal.ChronoUnit
 
-private val DIAS = arrayOf("D", "S", "T", "Q", "Q", "S", "S")
+/** Letra do dia da semana, começando na segunda. */
+private val DIAS = arrayOf("S", "T", "Q", "Q", "S", "S", "D")
+private fun letra(d: LocalDate) = DIAS[d.dayOfWeek.value - 1]
 
 private val traco = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
 
@@ -39,10 +41,14 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
     var descansoMin = 0
     var choques: Set<String> = emptySet()
     var agora: Long = System.currentTimeMillis()
+    var comps: List<Compromisso> = emptyList()
+    var sono: List<LongArray> = emptyList()
     var onPlantao: ((Plantao) -> Unit)? = null
+    var onCompromisso: ((Compromisso) -> Unit)? = null
     var onDia: ((LocalDate) -> Unit)? = null
+    private val hitsC = mutableListOf<Pair<RectF, Compromisso>>()
 
-    private val hourH = ctx.dpf(28f)
+    private val hourH = ctx.dpf(40f)
     private val headH = ctx.dpf(56f)
     private val axisW = ctx.dpf(30f)
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -57,7 +63,7 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
     private fun dpf(v: Float) = context.dpf(v)
 
     override fun onDraw(c: Canvas) {
-        hits.clear()
+        hits.clear(); hitsC.clear()
         val colW = (width - axisW - dpf(6f)) / 7f
         val hoje = agora.ldt().toLocalDate()
         tp.textAlign = Paint.Align.CENTER
@@ -65,7 +71,7 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
             val date = semanaIni.plusDays(d.toLong())
             val cx = axisW + colW * d + colW / 2
             tp.textSize = context.spf(11f); tp.color = pal.mute; tp.isFakeBoldText = false
-            c.drawText(DIAS[d], cx, dpf(18f), tp)
+            c.drawText(letra(date), cx, dpf(18f), tp)
             if (date == hoje) {
                 paint.style = Paint.Style.FILL; paint.color = pal.acc
                 c.drawCircle(cx, dpf(37f), dpf(14f), paint); tp.color = Color.WHITE
@@ -75,7 +81,7 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
         }
         paint.style = Paint.Style.STROKE; paint.strokeWidth = dpf(1f); paint.color = pal.line
         tp.textAlign = Paint.Align.RIGHT; tp.textSize = context.spf(10f); tp.color = pal.mute; tp.isFakeBoldText = false
-        for (hh in 0..24 step 3) {
+        for (hh in 0..24 step 2) {
             val yy = headH + hh * hourH
             c.drawLine(axisW, yy, width - dpf(6f), yy, paint)
             if (hh < 24) c.drawText("%02d".format(hh), axisW - dpf(6f), yy + dpf(4f), tp)
@@ -87,20 +93,39 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
             val ds = date.ms(); val de = date.plusDays(1).ms()
             val x0 = axisW + colW * d + dpf(2f)
             val x1 = x0 + colW - dpf(4f)
-            for (j in Livre.janelas(dados, ds, de, descansoMin)) {
+            // sono: faixa lilás clara
+            for (sn in sono) {
+                val a = maxOf(sn[0], ds); val b = minOf(sn[1], de)
+                if (a < b) { r.set(x0, y(a, ds), x1, y(b, ds)); paint.color = 0xFFEEF2FF.toInt(); c.drawRect(r, paint) }
+            }
+            val extras = sono + comps.map { longArrayOf(it.inicio, it.fim) }
+            for (j in Livre.janelas(dados, ds, de, descansoMin, extras)) {
                 if (j.fim - j.ini < HOUR) continue
                 r.set(x0, y(j.ini, ds) + dpf(1f), x1, y(j.fim, ds) - dpf(1f))
                 paint.color = pal.livreFundo
                 c.drawRoundRect(r, rad, rad, paint)
-                if (r.height() > dpf(40f)) {
+                if (r.height() > dpf(30f)) {
                     tp.textAlign = Paint.Align.CENTER; tp.color = pal.livreTexto
-                    tp.textSize = context.spf(10f); tp.isFakeBoldText = true
+                    tp.textSize = context.spf(12f); tp.isFakeBoldText = true
                     c.drawText(horasCurto(j.min), r.centerX(), r.centerY() + dpf(4f), tp)
                 }
             }
             if (descansoMin > 0) for (p in dados) {
                 val s = maxOf(p.fim, ds); val e = minOf(p.fim + descansoMin * MIN, de)
                 if (s < e) { r.set(x0, y(s, ds), x1, y(e, ds)); paint.color = pal.descanso; c.drawRoundRect(r, rad, rad, paint) }
+            }
+            // compromissos
+            for (cp in comps) {
+                val a = maxOf(cp.inicio, ds); val b = minOf(cp.fim, de)
+                if (a >= b) continue
+                r.set(x0, y(a, ds) + dpf(1f), x1, y(b, ds) - dpf(1f))
+                val cc = Compromisso.cor(cp.categoria)
+                paint.color = tinta(cc, 0.22f); c.drawRoundRect(r, rad, rad, paint)
+                hitsC.add(RectF(r) to cp)
+                c.save(); c.clipRect(r)
+                tp.textAlign = Paint.Align.LEFT; tp.color = escura(cc); tp.textSize = context.spf(10f); tp.isFakeBoldText = true
+                c.drawText(cp.titulo, r.left + dpf(5f), r.top + dpf(13f), tp)
+                c.restore()
             }
             // plantões do dia; os que se sobrepõem ficam lado a lado
             val segs = dados.map { Triple(it, maxOf(it.inicio, ds), minOf(it.fim, de)) }.filter { it.second < it.third }.sortedBy { it.second }
@@ -126,12 +151,12 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
                 hits.add(RectF(r) to p)
                 c.save(); c.clipRect(r)
                 tp.textAlign = Paint.Align.LEFT; tp.color = escura(cc)
-                tp.textSize = context.spf(10f); tp.isFakeBoldText = true
-                var ty = r.top + dpf(13f)
+                tp.textSize = context.spf(11f); tp.isFakeBoldText = true
+                var ty = r.top + dpf(15f)
                 c.drawText(if (s == p.inicio) hm(p.inicio) else "cont.", r.left + dpf(6f), ty, tp)
                 tp.isFakeBoldText = false
                 for (wd in abrev(p.local).split(" ")) {
-                    ty += dpf(12f)
+                    ty += dpf(14f)
                     if (ty > r.bottom - dpf(3f)) break
                     c.drawText(wd, r.left + dpf(6f), ty, tp)
                 }
@@ -154,7 +179,9 @@ class WeekView(ctx: Context, private val pal: Pal) : View(ctx) {
             MotionEvent.ACTION_DOWN -> return true
             MotionEvent.ACTION_UP -> {
                 val hit = hits.lastOrNull { it.first.contains(e.x, e.y) }
+                val hitC = hitsC.lastOrNull { it.first.contains(e.x, e.y) }
                 if (hit != null) onPlantao?.invoke(hit.second)
+                else if (hitC != null) onCompromisso?.invoke(hitC.second)
                 else if (e.y < headH && e.x > axisW) {
                     val d = ((e.x - axisW) / ((width - axisW - dpf(6f)) / 7f)).toInt().coerceIn(0, 6)
                     onDia?.invoke(semanaIni.plusDays(d.toLong()))
@@ -173,6 +200,8 @@ class MonthView(ctx: Context, private val pal: Pal) : View(ctx) {
     var descansoMin = 0
     var choques: Set<String> = emptySet()
     var selecionado: LocalDate? = null
+    var comps: List<Compromisso> = emptyList()
+    var comSono = false
     var hoje: LocalDate = LocalDate.now()
     var onDia: ((LocalDate) -> Unit)? = null
 
@@ -186,7 +215,7 @@ class MonthView(ctx: Context, private val pal: Pal) : View(ctx) {
 
     private fun inicioGrade(): LocalDate {
         val f = mesAtual.atDay(1)
-        return f.minusDays((f.dayOfWeek.value % 7).toLong())
+        return f.minusDays((f.dayOfWeek.value - 1).toLong())
     }
 
     private fun semanas(): Int {
@@ -202,6 +231,8 @@ class MonthView(ctx: Context, private val pal: Pal) : View(ctx) {
         val rad = dpf(10f)
         tp.textAlign = Paint.Align.CENTER; tp.textSize = context.spf(11f); tp.color = pal.mute; tp.isFakeBoldText = false
         for (i in 0..6) c.drawText(DIAS[i], cw * i + cw / 2, dpf(18f), tp)
+        val gIni = inicioGrade().ms(); val gFim = inicioGrade().plusDays(semanas() * 7L + 1).ms()
+        val extras = (if (comSono) Livre.sono(dados, gIni - DAY, gFim) else emptyList()) + comps.map { longArrayOf(it.inicio, it.fim) }
         val g = inicioGrade()
         for (i in 0 until semanas() * 7) {
             val d = g.plusDays(i.toLong())
@@ -211,9 +242,10 @@ class MonthView(ctx: Context, private val pal: Pal) : View(ctx) {
             val noMes = YearMonth.from(d) == mesAtual
             val ds = d.ms(); val de = d.plusDays(1).ms()
             val doDia = dados.filter { it.inicio in ds until de }
-            val livreMin = Livre.livreNoDia(dados, d, descansoMin)
+            val livreMin = Livre.livreNoDia(dados, d, descansoMin, extras)
             paint.style = Paint.Style.FILL
-            paint.color = if (livreMin >= 1440) pal.livreFundo else if (noMes) pal.surface else pal.bg
+            val semNada = doDia.isEmpty() && dados.none { it.inicio < de && it.fim > ds } && comps.none { it.inicio < de && it.fim > ds }
+            paint.color = if (semNada) pal.livreFundo else if (noMes) pal.surface else pal.bg
             c.drawRoundRect(r, rad, rad, paint)
             val cx = doDia.any { it.id in choques }
             if (cx || d == selecionado) {
@@ -251,7 +283,7 @@ class MonthView(ctx: Context, private val pal: Pal) : View(ctx) {
             }
             if (livreMin >= 60 && noMes) {
                 tp.color = pal.livreTexto; tp.textSize = context.spf(10f); tp.isFakeBoldText = true
-                c.drawText(if (livreMin >= 1440) "livre" else "${livreMin / 60}h livre", r.left + dpf(6f), r.bottom - dpf(7f), tp)
+                c.drawText(if (semNada) "livre" else "${livreMin / 60}h livre", r.left + dpf(6f), r.bottom - dpf(7f), tp)
             }
         }
     }

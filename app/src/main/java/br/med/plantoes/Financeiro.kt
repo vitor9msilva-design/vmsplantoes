@@ -46,6 +46,9 @@ data class ResumoMes(
 
 private fun chaveFixo(r: RendaFixa) = "fixo:" + r.id
 
+/** Meta em R$/h de um local: a própria, se definida, ou a geral. */
+fun metaHoraLocal(d: Dados, local: String): Double = d.regras[local.trim()]?.metaHora?.takeIf { it > 0 } ?: d.meta
+
 /** Estimativa de ganho de um plantão futuro: valor fixo, ou sua média R$/h nesse hospital nos últimos 90 dias. */
 internal fun Telas.estimativa(p: Plantao, d: Dados): Double? {
     if (p.local.trim() in d.locaisFixos && p.valor <= 0) return 0.0
@@ -72,7 +75,7 @@ internal fun Telas.resumoMes(d: Dados, ym: YearMonth): ResumoMes {
     }
     for (r in fixosMes) { esperado += r.valor; recebido += d.recebidos[Recebimentos.chave(ym.year, ym.monthValue, chaveFixo(r))]?.valor ?: 0.0 }
     val ehMeta = { p: Plantao -> !p.avulso && !(p.local.trim() in d.locaisFixos && p.valor <= 0) }
-    val metaAuto = doMes.filter(ehMeta).sumOf { it.horas * d.meta } + fixo
+    val metaAuto = doMes.filter(ehMeta).sumOf { it.horas * metaHoraLocal(d, it.local) } + fixo
     val fixLanc = comGanho.filter { !it.avulso }
     val avLanc = comGanho.filter { it.avulso }
     return ResumoMes(
@@ -83,7 +86,7 @@ internal fun Telas.resumoMes(d: Dados, ym: YearMonth): ResumoMes {
         feitos.count { !it.temGanho && it.local.trim() !in d.locaisFixos },
         esperado, recebido,
         meta = if (d.metaMes > 0) d.metaMes else metaAuto,
-        metaLancada = fixLanc.sumOf { it.horas * d.meta },
+        metaLancada = fixLanc.sumOf { it.horas * metaHoraLocal(d, it.local) },
         prodFixos = fixLanc.sumOf { it.ganho },
         prodAvulsos = avLanc.sumOf { it.ganho },
         avulsos = doMes.count { it.avulso },
@@ -102,18 +105,20 @@ private fun mesCurto(ym: YearMonth): String =
 
 // ======================= FINANCEIRO =======================
 fun Telas.financeiro(d: Dados): View {
-    tickers.clear(); meta = d.meta; locaisFixos = d.locaisFixos
+    preparar(d)
     val v = ui.col()
-    v.addView(ui.cabecalho("Financeiro"))
+    v.addView(ui.cabecalho("Financeiro") { a.irPara(5) })
     val tg = MaterialButtonToggleGroup(ui.c).apply { isSingleSelection = true; isSelectionRequired = true }
     val estilo = com.google.android.material.R.attr.materialButtonOutlinedStyle
     val b0 = MaterialButton(ui.c, null, estilo).apply { text = "Mês"; isAllCaps = false; id = View.generateViewId() }
+    val bH = MaterialButton(ui.c, null, estilo).apply { text = "Hospitais"; isAllCaps = false; id = View.generateViewId() }
     val b1 = MaterialButton(ui.c, null, estilo).apply { text = "Linha do tempo"; isAllCaps = false; id = View.generateViewId() }
-    tg.addView(b0, ui.lp(0, WRAP, peso = 1f)); tg.addView(b1, ui.lp(0, WRAP, peso = 1f))
-    tg.check(if (finModo == 0) b0.id else b1.id)
-    tg.addOnButtonCheckedListener { _, id, ok -> val n = if (id == b1.id) 1 else 0; if (ok && n != finModo) { finModo = n; tg.post { a.redesenhar() } } }
+    val ids = listOf(b0.id, b1.id, bH.id)   // finModo: 0 mês, 1 linha do tempo, 2 hospitais
+    tg.addView(b0, ui.lp(0, WRAP, peso = 0.8f)); tg.addView(bH, ui.lp(0, WRAP, peso = 1f)); tg.addView(b1, ui.lp(0, WRAP, peso = 1.3f))
+    tg.check(ids[finModo.coerceIn(0, 2)])
+    tg.addOnButtonCheckedListener { _, id, ok -> val n = ids.indexOf(id); if (ok && n != finModo) { finModo = n; tg.post { a.redesenhar() } } }
     v.addView(tg, ui.lp(bottom = 12))
-    if (finModo == 1) linhaDoTempo(v, d) else mesFinanceiro(v, d)
+    when (finModo) { 1 -> linhaDoTempo(v, d); 2 -> hospitais(v, d); else -> mesFinanceiro(v, d) }
     return v
 }
 
@@ -244,7 +249,7 @@ private fun Telas.mesFinanceiro(v: LinearLayout, d: Dados) {
         v.addView(ui.secao("Fechamento", if (r.esperadoReceber > 0) "recebido ${brl0(r.recebido)} de ${brl0(r.esperadoReceber)}" else null))
         val linhas = mutableListOf<View>()
         for (fx in fixosMes) {
-            val h = feitos.filter { it.local.trim() == fx.local.trim() && fx.local.isNotBlank() && it.valor <= 0 }.sumOf { it.horas }
+            val h = feitos.filter { Fixos.casa(it.local, fx) && it.valor <= 0 }.sumOf { it.horas }
             val sub = "Salário fixo" + if (h > 0) " · ${horas(Math.round(h * 60))} de plantão · ${brl0(fx.valor / h)}/h" else ""
             linhas += linhaFechamento(d, ym, chaveFixo(fx), fx.nome, sub, pal.accEscuro, fx.valor, null, true)
         }
@@ -493,5 +498,99 @@ class MesesChart(ctx: Context, private val pal: Pal) : View(ctx) {
             return true
         }
         return super.onTouchEvent(e)
+    }
+}
+
+
+// ======================= HOSPITAIS =======================
+/** Quanto cada local rende no mês: total, R$/h contra a meta dele (que pode ser própria) e os últimos 6 meses. */
+private fun Telas.hospitais(v: LinearLayout, d: Dados) {
+    val pal = ui.pal
+    val nav = ui.lin()
+    nav.addView(ui.icone(R.drawable.ic_ant, "Mês anterior", pal.ink2) { mesGanhos = mesGanhos.minusMonths(1); a.redesenhar() },
+        LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+    nav.addView(ui.tv(mesAno(mesGanhos), 16f, pal.ink, 600).apply { gravity = Gravity.CENTER }, ui.lp(0, WRAP, peso = 1f))
+    nav.addView(ui.icone(R.drawable.ic_prox, "Próximo mês", pal.ink2) { mesGanhos = mesGanhos.plusMonths(1); a.redesenhar() },
+        LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+    v.addView(nav, ui.lp(bottom = 8))
+
+    data class Linha(val local: String, val total: Double, val horas: Double, val plantoes: Int, val salario: RendaFixa?, val ganhoMeta: Double, val metaH: Double, val horasLanc: Double)
+    fun calc(local: String, ym: YearMonth): Linha {
+        val ini = ym.atDay(1).ms(); val fim = ym.plusMonths(1).atDay(1).ms()
+        val ps = d.ativos.filter { it.local.trim().equals(local, true) && it.inicio in ini until fim && it.inicio <= d.now }
+        val fx = d.fixos.firstOrNull { Fixos.casa(local, it) && it.ativaEm(ym) }
+        val g = ps.filter { it.temGanho && !(fx != null && it.valor <= 0) }
+        val tot = (fx?.valor ?: 0.0) + g.sumOf { it.ganho }
+        val metaH = metaHoraLocal(d, local)
+        return Linha(local, tot, ps.sumOf { it.horas }, ps.size, fx, g.filter { !it.avulso }.sumOf { it.ganho }, metaH, g.filter { !it.avulso }.sumOf { it.horas })
+    }
+    val locais = (d.ativos.map { it.local.trim() } + d.regras.keys + d.fixos.mapNotNull { it.local.trim().takeIf { l -> l.isNotEmpty() } })
+        .filter { it.isNotEmpty() }.distinctBy { it.lowercase(PT) }
+    val linhas = locais.map { calc(it, mesGanhos) }.sortedByDescending { it.total }
+    if (linhas.isEmpty()) { v.addView(vazioGrande("Nenhum local ainda", "Cadastre seus locais em Ajustes › Locais de trabalho.")); return }
+
+    val totalMes = linhas.sumOf { it.total }
+    v.addView(ui.tv("${brl0(totalMes)} no mês, somando todos os locais", 14f, pal.mute, 500), ui.lp(bottom = 10))
+
+    for (l in linhas) {
+        val cor = corDo(l.local)
+        val card = ui.card(raio = 20f)
+        val c = ui.col(18, 16)
+        val topo = ui.lin()
+        topo.addView(ui.ponto(cor, 12))
+        topo.addView(ui.tv(l.local, 18f, pal.ink, 700), ui.lp(0, WRAP, start = 10, peso = 1f))
+        val rg = d.regras[l.local]
+        val tipo = when { l.salario != null -> "Salário"; rg?.pagamento == Regra.PLANTAO -> "Por plantão"; rg?.pagamento == Regra.HORA -> "Por hora"; else -> "Produtividade" }
+        topo.addView(ui.pill(tipo, ColorUtils.blendARGB(cor, android.graphics.Color.BLACK, 0.3f), ColorUtils.setAlphaComponent(cor, 34)))
+        c.addView(topo)
+        // total grande
+        c.addView(ui.tv(brl0(l.total), 32f, pal.ink, 700, num = true), ui.lp(top = 12))
+        val porH = if (l.horas > 0) l.total / l.horas else 0.0
+        c.addView(ui.tv("${pl(l.plantoes, "plantão", "plantões")} · ${horas(Math.round(l.horas * 60))}" + if (l.horas > 0) " · ${brl0(porH)}/h" else "",
+            14f, pal.ink2, 500, num = true), ui.lp(top = 2))
+        // meta do local
+        if (l.salario == null && l.horasLanc > 0) {
+            val mediaLanc = l.ganhoMeta / l.horasLanc
+            val ok = mediaLanc >= l.metaH
+            val barra = ui.lin().apply { background = ui.fundo(pal.surface2, 4f) }
+            val fr = (mediaLanc / l.metaH).toFloat().coerceIn(0.02f, 1f)
+            barra.addView(View(ui.c).apply { background = ui.fundo(if (ok) pal.livre else pal.alerta, 4f) }, LinearLayout.LayoutParams(0, ui.dp(8), fr))
+            barra.addView(View(ui.c), LinearLayout.LayoutParams(0, ui.dp(8), 1f - fr + 0.0001f))
+            c.addView(barra, ui.lp(top = 12))
+            val dif = l.ganhoMeta - l.metaH * l.horasLanc
+            c.addView(ui.tv((if (dif >= 0) "+" else "−") + brl0(Math.abs(dif)) + (if (dif >= 0) " acima" else " abaixo") +
+                " da meta de ${brl0(l.metaH)}/h nos plantões fixos lançados", 13f, if (ok) pal.livreTexto else pal.alerta, 600), ui.lp(top = 6))
+        } else if (l.salario != null) {
+            c.addView(ui.tv("Salário fixo de ${brl0(l.salario.valor)}: os plantões aqui não entram na meta por hora", 13f, pal.mute), ui.lp(top = 8))
+        }
+        // últimos 6 meses
+        val hist = (5 downTo 0).map { mesGanhos.minusMonths(it.toLong()) }.map { it to calc(l.local, it).total }
+        val maxH = hist.maxOf { it.second }.takeIf { it > 0 } ?: 1.0
+        val graf = ui.lin(Gravity.BOTTOM)
+        for ((ym, t) in hist) {
+            val col = ui.col(); col.gravity = Gravity.CENTER_HORIZONTAL
+            val alto = ui.dp(46)
+            val caixa = android.widget.FrameLayout(ui.c)
+            caixa.addView(View(ui.c).apply { background = ui.fundo(if (ym == mesGanhos) cor else ColorUtils.setAlphaComponent(cor, 90), 4f) },
+                android.widget.FrameLayout.LayoutParams(ui.dp(18), maxOf(ui.dp(2), (alto * t / maxH).toInt()), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+            col.addView(caixa, LinearLayout.LayoutParams(MATCH, alto))
+            col.addView(ui.tv(mesCurto(ym), 10f, if (ym == mesGanhos) pal.ink else pal.mute, if (ym == mesGanhos) 700 else 500).apply { gravity = Gravity.CENTER }, ui.lp(top = 4))
+            graf.addView(col, ui.lp(0, WRAP, peso = 1f))
+        }
+        c.addView(graf, ui.lp(top = 14))
+        // ações
+        val acoes = ui.lin()
+        if (l.salario == null) acoes.addView(MaterialButton(ui.c, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+            isAllCaps = false; textSize = 13f
+            text = if (rg != null && rg.metaHora > 0) "Meta própria: ${brl0(rg.metaHora)}/h" else "Meta: ${brl0(d.meta)}/h (geral)"
+            setOnClickListener { a.editarMetaLocal(l.local) }
+        }, ui.lp(0, WRAP, peso = 1f))
+        acoes.addView(MaterialButton(ui.c, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            isAllCaps = false; textSize = 13f; text = "Configurar"
+            setOnClickListener { a.editarRegra(l.local) }
+        }, ui.lp(WRAP, WRAP, start = 8))
+        c.addView(acoes, ui.lp(top = 12))
+        card.addView(c)
+        v.addView(card)
     }
 }

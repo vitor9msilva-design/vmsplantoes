@@ -97,6 +97,8 @@ data class Regra(
     val pagamento: String = PRODUCAO,
     val valorPlantao: Double = 0.0,
     val valorHora: Double = 0.0,
+    /** Meta própria deste local em R$/h (0 = usa a meta geral). */
+    val metaHora: Double = 0.0,
 ) {
     val configurada: Boolean get() = when (pagamento) {
         PLANTAO -> valorPlantao > 0
@@ -134,7 +136,8 @@ object Regras {
         return o.keys().asSequence().associateWith { k ->
             val r = o.getJSONObject(k)
             Regra(r.optDouble("porFicha", 0.0), r.optDouble("porUti", 0.0), r.optInt("deslocMin", 0), r.optString("levar", ""),
-                r.optString("pagamento", Regra.PRODUCAO), r.optDouble("valorPlantao", 0.0), r.optDouble("valorHora", 0.0))
+                r.optString("pagamento", Regra.PRODUCAO), r.optDouble("valorPlantao", 0.0), r.optDouble("valorHora", 0.0),
+                r.optDouble("metaHora", 0.0))
         }
     }
 
@@ -144,7 +147,8 @@ object Regras {
         val o = try { JSONObject(Store.prefs(ctx).getString("regras", "{}")!!) } catch (_: Exception) { JSONObject() }
         o.put(local.trim(), JSONObject().put("porFicha", r.porFicha).put("porUti", r.porUti)
             .put("deslocMin", r.deslocMin).put("levar", r.levar)
-            .put("pagamento", r.pagamento).put("valorPlantao", r.valorPlantao).put("valorHora", r.valorHora))
+            .put("pagamento", r.pagamento).put("valorPlantao", r.valorPlantao).put("valorHora", r.valorHora)
+            .put("metaHora", r.metaHora))
         Store.prefs(ctx).edit().putString("regras", o.toString()).apply()
         Paleta.atribuir(ctx, listOf(local.trim()))
     }
@@ -289,6 +293,16 @@ object Store {
         }
     }
 
+    /** Locais de trabalho que vieram no arquivo da página (se houver): nome e, opcionalmente, como paga. */
+    fun lerLocais(txt: String): List<Pair<String, Regra>> = try {
+        val arr = JSONObject(txt).optJSONArray("locais") ?: JSONArray()
+        (0 until arr.length()).map { i ->
+            val x = arr.getJSONObject(i)
+            x.getString("nome").trim() to Regra(x.optDouble("porFicha", 0.0), x.optDouble("porUti", 0.0), x.optInt("deslocMin", 0),
+                x.optString("levar", ""), x.optString("pagamento", Regra.PRODUCAO), x.optDouble("valorPlantao", 0.0), x.optDouble("valorHora", 0.0))
+        }.filter { it.first.isNotEmpty() }
+    } catch (_: Exception) { emptyList() }
+
     /** Salários fixos que vieram no arquivo da página (se houver). */
     fun lerFixos(txt: String): List<RendaFixa> = try {
         val arr = JSONObject(txt).optJSONArray("fixos") ?: JSONArray()
@@ -322,8 +336,9 @@ data class Janela(val ini: Long, val fim: Long, val antes: Plantao?, val depois:
 
 /** Calcula os intervalos livres entre plantões, opcionalmente reservando descanso após cada um. */
 object Livre {
-    private fun ocupado(list: List<Plantao>, restMin: Int): List<LongArray> {
-        val iv = list.filter { it.ativo }.map { longArrayOf(it.inicio, it.fim + restMin * MIN) }.sortedBy { it[0] }
+    private fun ocupado(list: List<Plantao>, restMin: Int, extras: List<LongArray> = emptyList()): List<LongArray> {
+        val iv = (list.filter { it.ativo }.map { longArrayOf(it.inicio, it.fim + restMin * MIN) } + extras.map { longArrayOf(it[0], it[1]) })
+            .sortedBy { it[0] }
         val out = mutableListOf<LongArray>()
         for (x in iv) {
             val last = out.lastOrNull()
@@ -332,10 +347,13 @@ object Livre {
         return out
     }
 
-    fun janelas(list: List<Plantao>, de: Long, ate: Long, restMin: Int): List<Janela> {
+    /**
+     * Intervalos livres entre [de] e [ate]. [extras] são outros períodos ocupados (sono, compromissos).
+     */
+    fun janelas(list: List<Plantao>, de: Long, ate: Long, restMin: Int, extras: List<LongArray> = emptyList()): List<Janela> {
         val res = mutableListOf<Janela>()
         var cur = de
-        for (b in ocupado(list, restMin)) {
+        for (b in ocupado(list, restMin, extras)) {
             if (b[1] <= cur) continue
             if (b[0] >= ate) break
             if (b[0] > cur) res.add(mk(list, cur, b[0], restMin))
@@ -349,8 +367,97 @@ object Livre {
     private fun mk(list: List<Plantao>, a: Long, b: Long, r: Int) =
         Janela(a, b, list.lastOrNull { it.ativo && it.fim + r * MIN == a }, list.firstOrNull { it.ativo && it.inicio == b })
 
-    fun livreNoDia(list: List<Plantao>, d: java.time.LocalDate, r: Int): Long =
-        janelas(list, d.ms(), d.plusDays(1).ms(), r).sumOf { it.fim - it.ini } / MIN
+    fun livreNoDia(list: List<Plantao>, d: java.time.LocalDate, r: Int, extras: List<LongArray> = emptyList()): Long =
+        janelas(list, d.ms(), d.plusDays(1).ms(), r, extras).sumOf { it.fim - it.ini } / MIN
+
+    /**
+     * Sono: das [iniH] às [fimH] horas, só nas noites em que não há plantão (quem está de noturno não dorme em casa).
+     */
+    fun sono(list: List<Plantao>, de: Long, ate: Long, iniH: Int = 23, fimH: Int = 6): List<LongArray> {
+        val out = mutableListOf<LongArray>()
+        var d = de.ldt().toLocalDate().minusDays(1)
+        val ult = ate.ldt().toLocalDate()
+        while (d <= ult) {
+            val s = d.atTime(iniH, 0).ms()
+            val e = (if (fimH <= iniH) d.plusDays(1) else d).atTime(fimH, 0).ms()
+            if (e > de && s < ate && list.none { it.ativo && it.inicio < e && it.fim > s }) out.add(longArrayOf(s, e))
+            d = d.plusDays(1)
+        }
+        return out
+    }
+
+    /** Divide as janelas na meia-noite, para listar dia a dia. */
+    fun porDia(js: List<Janela>): List<Janela> = js.flatMap { j ->
+        val out = mutableListOf<Janela>()
+        var ini = j.ini
+        while (ini < j.fim) {
+            val meiaNoite = ini.ldt().toLocalDate().plusDays(1).ms()
+            val fim = minOf(meiaNoite, j.fim)
+            out.add(Janela(ini, fim, if (ini == j.ini) j.antes else null, if (fim == j.fim) j.depois else null))
+            ini = fim
+        }
+        out
+    }
+
+    /** Tudo o que ocupa tempo além dos plantões: sono (se ligado) e compromissos. */
+    fun extras(list: List<Plantao>, comps: List<Compromisso>, de: Long, ate: Long, comSono: Boolean): List<LongArray> =
+        (if (comSono) sono(list, de, ate) else emptyList()) +
+            comps.filter { it.fim > de && it.inicio < ate }.map { longArrayOf(it.inicio, it.fim) }
+}
+
+/** Compromisso pessoal (estudo, consulta, aula...): ocupa tempo na agenda, mas não é plantão. */
+data class Compromisso(
+    val id: String = UUID.randomUUID().toString(),
+    val titulo: String,
+    val inicio: Long,
+    val durMin: Int,
+    val categoria: String = "Pessoal",
+    val obs: String = "",
+) {
+    val fim: Long get() = inicio + durMin * MIN
+
+    fun toJson(): JSONObject = JSONObject().put("id", id).put("titulo", titulo).put("inicio", inicio)
+        .put("durMin", durMin).put("categoria", categoria).put("obs", obs)
+
+    companion object {
+        val CATEGORIAS = listOf("Estudo", "Aula", "Consulta", "Academia", "Pessoal", "Outro")
+        fun cor(cat: String): Int = when (cat) {
+            "Estudo" -> 0xFF0EA5E9.toInt(); "Aula" -> 0xFF6366F1.toInt(); "Consulta" -> 0xFFF43F5E.toInt()
+            "Academia" -> 0xFF14B8A6.toInt(); "Pessoal" -> 0xFF64748B.toInt(); else -> 0xFF78716C.toInt()
+        }
+        fun fromJson(o: JSONObject) = Compromisso(o.getString("id"), o.getString("titulo"), o.getLong("inicio"), o.getInt("durMin"),
+            o.optString("categoria", "Pessoal"), o.optString("obs", ""))
+    }
+}
+
+object Compromissos {
+    private var cache: MutableList<Compromisso>? = null
+
+    fun todos(ctx: Context): MutableList<Compromisso> {
+        cache?.let { return it }
+        val l = mutableListOf<Compromisso>()
+        val f = File(ctx.filesDir, "compromissos.json")
+        if (f.exists()) try {
+            val arr = JSONArray(f.readText()); for (i in 0 until arr.length()) l.add(Compromisso.fromJson(arr.getJSONObject(i)))
+        } catch (_: Exception) { }
+        l.sortBy { it.inicio }; cache = l; return l
+    }
+
+    private fun gravar(ctx: Context) {
+        val l = todos(ctx); l.sortBy { it.inicio }
+        val arr = JSONArray(); l.forEach { arr.put(it.toJson()) }
+        val tmp = File(ctx.filesDir, "compromissos.tmp"); tmp.writeText(arr.toString())
+        tmp.renameTo(File(ctx.filesDir, "compromissos.json"))
+    }
+
+    fun salvar(ctx: Context, novos: List<Compromisso>) {
+        val l = todos(ctx)
+        for (c in novos) { val i = l.indexOfFirst { it.id == c.id }; if (i >= 0) l[i] = c else l.add(c) }
+        gravar(ctx)
+    }
+
+    fun remover(ctx: Context, ids: Set<String>) { todos(ctx).removeAll { it.id in ids }; gravar(ctx) }
+    fun substituir(ctx: Context, novos: List<Compromisso>) { val l = todos(ctx); l.clear(); l.addAll(novos); gravar(ctx) }
 }
 
 /** Pagamento recebido de um hospital num mês (para conferir com o esperado). */
@@ -440,8 +547,24 @@ object Fixos {
 
     fun remover(ctx: Context, id: String) { gravar(ctx, todos(ctx).filter { it.id != id }); Alarms.reagendar(ctx) }
 
+    /**
+     * O plantão neste local é pago por este salário? Vale o local vinculado (sem diferenciar maiúsculas);
+     * se o salário não tem local vinculado, vale quando o nome do local aparece no nome do salário (ex.: "XYZ (contrato)").
+     */
+    fun casa(local: String, f: RendaFixa): Boolean {
+        val l = local.trim().lowercase(PT)
+        if (l.isEmpty()) return false
+        if (f.local.isNotBlank()) return f.local.trim().lowercase(PT) == l
+        val nome = f.nome.trim().lowercase(PT)
+        return nome == l || (l.length >= 3 && Regex("(^|[^\\p{L}\\p{N}])" + Regex.escape(l) + "($|[^\\p{L}\\p{N}])").containsMatchIn(nome))
+    }
+
+    /** Dos locais informados, os que são pagos por salário fixo (com o nome exatamente como aparece nos plantões). */
+    fun locaisDoSalario(locais: Collection<String>, fixos: List<RendaFixa>): Set<String> =
+        (locais.map { it.trim() }.filter { l -> fixos.any { casa(l, it) } } + fixos.map { it.local.trim() }.filter { it.isNotEmpty() }).toSet()
+
     /** Locais cujos plantões são pagos por salário fixo. */
-    fun locais(ctx: Context): Set<String> = todos(ctx).map { it.local.trim() }.filter { it.isNotEmpty() }.toSet()
+    fun locais(ctx: Context): Set<String> = locaisDoSalario(Store.all(ctx).map { it.local } + Regras.todas(ctx).keys, todos(ctx))
 
     fun metaMes(ctx: Context): Double = Store.prefs(ctx).getFloat("metaMes", 0f).toDouble()
     fun salvarMetaMes(ctx: Context, v: Double) = Store.prefs(ctx).edit().putFloat("metaMes", v.toFloat()).apply()
@@ -449,15 +572,16 @@ object Fixos {
 
 /** Cópia de segurança completa: plantões e todas as configurações. */
 object Backup {
-    private val CHAVES = listOf("series", "regras", "recebidos", "fixos", "cores", "tema", "metaHora", "metaMes", "descansoH", "minLivreH", "volMax")
+    private val CHAVES = listOf("sono", "series", "regras", "recebidos", "fixos", "cores", "tema", "metaHora", "metaMes", "descansoH", "minLivreH", "volMax")
 
     fun gerar(ctx: Context): String {
         val p = Store.prefs(ctx)
         val prefs = JSONObject()
         for (k in CHAVES) when (val v = p.all[k]) { null -> {}; else -> prefs.put(k, JSONObject().put("t", v.javaClass.simpleName).put("v", v.toString())) }
         val arr = JSONArray(); Store.all(ctx).forEach { arr.put(it.toJson()) }
+        val comps = JSONArray(); Compromissos.todos(ctx).forEach { comps.put(it.toJson()) }
         return JSONObject().put("formato", "plantoes-backup-v1").put("criado", System.currentTimeMillis())
-            .put("plantoes", arr).put("prefs", prefs).toString(1)
+            .put("plantoes", arr).put("compromissos", comps).put("prefs", prefs).toString(1)
     }
 
     /** Retorna quantos plantões vieram. Lança exceção se o arquivo não for um backup. */
@@ -477,6 +601,7 @@ object Backup {
         }
         e.apply()
         Paleta.carregar(ctx)
+        o.optJSONArray("compromissos")?.let { a -> Compromissos.substituir(ctx, (0 until a.length()).map { Compromisso.fromJson(a.getJSONObject(it)) }) }
         Store.substituir(ctx, ps)
         return ps.size
     }

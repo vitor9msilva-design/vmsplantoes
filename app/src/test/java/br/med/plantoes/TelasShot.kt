@@ -85,17 +85,27 @@ class TelasShot {
         override fun abrirDia(dia: LocalDate) {}
         override fun tornarFixo(p: Plantao) {}
         override fun automatizar() {}
+        override fun editarCompromisso(c: Compromisso?, preset: Long?) {}
+        override fun excluirCompromisso(c: Compromisso) {}
+        override fun exportarLivres() {}
+        override fun editarMetaLocal(local: String) {}
+        override fun alternarSono(ligar: Boolean) {}
+        override fun voltar() {}
     }
 
     private fun dados(faltas: List<String> = emptyList(), dias: Long = 60, antes: Long = 400) =
         Dados(lista.filter { it.inicio < hoje.plusDays(dias).ms() && it.inicio > hoje.minusDays(antes).ms() }, agora, 0, 6, faltas, true, "1.5",
-            mapOf("Santa Clara Sul" to Regra(50.0, 150.0, 40, "carimbo e jaleco"), "Santa Maria" to Regra(50.0, 0.0, 25),
+            mapOf("Santa Clara Sul" to Regra(50.0, 150.0, 40, "carimbo e jaleco", metaHora = 110.0), "Santa Maria" to Regra(50.0, 0.0, 25),
                 "Hospital Central" to Regra(pagamento = Regra.PLANTAO, valorPlantao = 1200.0, deslocMin = 30),
                 "Clínica Sul" to Regra(pagamento = Regra.HORA, valorHora = 110.0)), 100.0,
             mapOf(Recebimentos.chave(2026, 11, "Hospital Central") to Recebido(3600.0, hoje.minusDays(1).ms()),
                 Recebimentos.chave(2026, 11, "Santa Clara Sul") to Recebido(3300.0, hoje.minusDays(1).ms()),
                 Recebimentos.chave(2026, 11, "fixo:hr") to Recebido(9000.0, hoje.minusDays(3).ms())),
             listOf(RendaFixa("hr", "Contrato Hospital Regional", 9000.0, "2026-06", "", "Hospital Regional")), 0.0,
+            comps = listOf(
+                Compromisso(titulo = "Estudar cardiologia", inicio = hoje.atTime(15, 0).ms(), durMin = 180, categoria = "Estudo"),
+                Compromisso(titulo = "Academia", inicio = hoje.plusDays(1).atTime(9, 0).ms(), durMin = 90, categoria = "Academia"),
+                Compromisso(titulo = "Aula do curso", inicio = hoje.plusDays(2).atTime(14, 0).ms(), durMin = 120, categoria = "Aula")),
             series = listOf(Serie("sm", "Santa Maria", "", "08:00", 720, "2026-05-20", 7), Serie("cn", "Clínica Norte", "Manhã", "07:00", 360, "2026-12-03", 14)))
 
     @Before fun cores() {
@@ -120,7 +130,9 @@ class TelasShot {
     @Test fun agenda() = paparazzi.snapshot(tela { it.agenda(dados(listOf("notificações"), dias = 5, antes = 1)) })
     @Test fun semana() = paparazzi.snapshot(tela { it.calendario(dados()) })
     @Test fun mes() = paparazzi.snapshot(tela { t -> t.calMes = true; t.calendario(dados()) })
-    @Test fun livres() = paparazzi.snapshot(tela { t -> t.calModo = 2; t.calendario(dados(dias = 4)) })
+    @Test fun livres() = paparazzi.snapshot(tela { t -> t.livDias = 4; t.livres(dados(dias = 6)) })
+    @Test fun hospitais() = paparazzi.snapshot(tela { t -> t.finModo = 2; t.mesGanhos = YearMonth.of(2026, 11); t.financeiro(dados()) })
+    @Test fun compromissos() = paparazzi.snapshot(tela { t -> t.agModo = 1; t.agenda(dados(dias = 6)) })
     @Test fun financeiroMes() = paparazzi.snapshot(tela { t -> t.mesGanhos = YearMonth.of(2026, 11); t.financeiro(dados(antes = 40).let { dd -> dd.copy(lista = dd.lista.filter { it.inicio >= LocalDate.of(2026, 11, 22).ms() || it.inicio < LocalDate.of(2026, 11, 1).ms() }) }) })
     @Test fun financeiroPrevisao() = paparazzi.snapshot(tela { t -> t.mesGanhos = YearMonth.of(2026, 12); t.financeiro(dados(dias = 8, antes = 40)) })
     @Test fun linhaDoTempo() = paparazzi.snapshot(tela { t -> t.finModo = 1; t.mesGanhos = YearMonth.of(2026, 12); t.financeiro(dados()) })

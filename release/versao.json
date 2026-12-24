@@ -1,5 +1,5 @@
 {
-  "versionCode": 14,
-  "versionName": "2.3",
-  "novidades": "• Corrige a vibração repetida: os avisos agora vibram uma vez só (antes podiam repetir até a notificação ser apagada).\n• A tela de alarme toca no máximo 1 minuto.\n• O app não mexe mais no volume do celular, não fura o Não perturbe e não pede isenção de bateria.\n• O aviso de fim de plantão (lançar fichas) agora é silencioso."
+  "versionCode": 15,
+  "versionName": "3.0",
+  "novidades": "• Nova aba Horas livres: dia a dia, com barra das 24 h e blocos grandes; desconta plantões, descanso, compromissos e o sono (23h–06h nas noites sem plantão).\n• Exportar horas livres em PDF, planilha ou calendário (.ics) para o app de estudos.\n• Agenda com a aba Compromissos (estudo, aula, consulta, academia...), que aparecem no calendário.\n• Financeiro › Hospitais: quanto cada local rende, R$/h, histórico de 6 meses e meta própria por hospital.\n• Semana de segunda a domingo e blocos maiores no calendário.\n• Plantões do local do salário (ex.: contrato) não entram na meta.\n• Ajustes agora fica na engrenagem no topo."
 }
